@@ -10,6 +10,7 @@ PR1VM_UnLoad and removal of the commands.
 */
 
 #include "quakedef.h"
+#include <limits.h>
 #include "keys.h"
 #include "pr1vm.h"
 #include "csqc_client.h"
@@ -52,8 +53,8 @@ PR1VM_UnLoad and removal of the commands.
 
 // Temp strings are garbage-collected: every string result is a heap copy padded to
 // a multiple of 4 bytes in a growable table, encoded as -(CSQC_TEMP_BASE + index) - a
-// range the shared PR1VM_GetString never resolves (NULL for num <= -2*MAX_PRSTR),
-// so only CSQC_Client_GetString decodes it. Strings are not overwritten by later
+// range reserved for map strings in the separate server VM. On the client,
+// only CSQC_Client_GetString decodes it. Strings are not overwritten by later
 // results; unreferenced ones are freed by CSQC_Client_StringGC after an outermost
 // VM call (conservative scan of the globals and the edict arena). strtbl/numstr
 // stay bound for the shared core but the client registers no strings in them.
@@ -2004,14 +2005,13 @@ CSQC_Client_GetString
 
 Bounded string reads of the client VM (untrusted downloaded csprogs.dat): a
 positive offset must lie inside the module's string block; anything beyond is a
-forged value and returns NULL (callers map it to ""/skip). The shared PR1VM_GetString
-stays unbounded (server/map strings live past numstrings), so the client bound
-lives here and is installed as vm->get_string.
+forged value and returns NULL (callers map it to ""/skip). The client installs
+this check as vm->get_string before using the shared PR1VM_GetString.
 =================
 */
 char *CSQC_Client_GetString(pr1vm_t *vm, int num)
 {
-	// GC'd temp strings live in a client-only range below the core's tables.
+	// Decode the client's GC'd strings before consulting the shared tables.
 	if (num <= -CSQC_TEMP_BASE) {
 		return vm ? CSQC_Client_TempString((const csqc_strpool_t *)vm->host_udata, num) : NULL;
 	}
@@ -2671,7 +2671,7 @@ static qbool CSQC_Client_ValidateFile(const char *path, int size, unsigned crc)
 	// frame in CSQC_Client_Update while a download is in progress; Hunk_AllocName
 	// would accumulate csprogs copies until the next map.
 	data = FS_LoadGameHeapFile(path, &filesize);
-	ok = CSQC_Client_ValidateData(data, filesize, size, crc);
+	ok = data && CSQC_Client_ValidateData(data, filesize, size, crc);
 	Q_free(data);
 	return ok;
 }
@@ -2682,7 +2682,7 @@ static qbool CSQC_Client_ValidateFile(const char *path, int size, unsigned crc)
 static qbool CSQC_Client_ValidateTmp(const char *path, int size, unsigned crc)
 {
 	FILE *f;
-	long len;
+	int64_t len;
 	byte *data;
 	qbool ok;
 
@@ -2693,7 +2693,8 @@ static qbool CSQC_Client_ValidateTmp(const char *path, int size, unsigned crc)
 	if (!f) {
 		return false;
 	}
-	if (fseek(f, 0, SEEK_END) != 0 || (len = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+	len = FS_FileLength(f);
+	if (len < 0 || len > INT_MAX || len >= PTRDIFF_MAX) {
 		fclose(f);
 		return false;
 	}
@@ -2825,7 +2826,7 @@ static qbool CSQC_Client_FindMainProgs(char *pathbuf, size_t bufsz, const char *
 
 		// One heap buffer serves both validation and write-back.
 		data = FS_LoadGameHeapFile(cands[i], &len);
-		if (!CSQC_Client_ValidateData(data, len, anycsqc ? 0 : sizep, anycsqc ? 0 : crc)) {
+		if (!data || !CSQC_Client_ValidateData(data, len, anycsqc ? 0 : sizep, anycsqc ? 0 : crc)) {
 			Q_free(data);
 			continue;
 		}
@@ -8159,7 +8160,14 @@ void CSQC_Client_InputFrame(usercmd_t *cmd)
 	}
 	if (s_csqc.in_angles >= 0) {
 		for (i = 0; i < 3; i++) {
-			cmd->angles[i] = (Q_rint(vm->globals[s_csqc.in_angles + i] * 65536.0 / 360.0) & 65535) * (360.0 / 65536.0);
+			float angle = vm->globals[s_csqc.in_angles + i];
+
+			// Module values may be non-finite or too large for Q_rint's int cast.
+			if (!isfinite(angle))
+				angle = 0;
+			else if (angle < -360 || angle > 360)
+				angle = fmodf(angle, 360);
+			cmd->angles[i] = (Q_rint(angle * 65536.0 / 360.0) & 65535) * (360.0 / 65536.0);
 		}
 	}
 	if (s_csqc.in_movevalues >= 0) {
@@ -9178,6 +9186,10 @@ static void CSQC_Client_ClearRegistrations(void)
 void CSQC_Client_Disconnect(void)
 {
 	int i;
+
+	// An aborted scene skips the screen's restore. Do this before deferred
+	// teardown can return, while the prediction still belongs to this map.
+	V_RestorePlayer();
 
 	// #69 module statics hold model pointers that die with this map/module
 	// (CL_ClearState -> Host_ClearMemory frees the models right after this

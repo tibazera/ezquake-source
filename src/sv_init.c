@@ -194,7 +194,7 @@ static unsigned SV_CheckModel(char *mdl)
 	unsigned char *buf;
 	unsigned short crc;
 	int filesize;
-	int mark;
+	size_t mark;
 
 	mark = Hunk_LowMark ();
 	buf = (byte *) FS_LoadGameHunkFile (mdl, &filesize);
@@ -538,6 +538,10 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	// which determines how big each edict is
 	// and allocate edicts
 	PR_LoadProgs ();
+
+	// NetQuake writes bypass sv.multicast, so only QW QuakeC and PR2
+	// can advertise HIDDEN (bit 2).
+	Cvar_SetROM(&sv_mod_extensions, pr_nqprogs ? "0" : "2");
 #ifdef WITH_NQPROGS
 	PR_InitPatchTables();
 #endif
@@ -586,26 +590,6 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 		svs.mvdprotocolextension1 &= ~MVD_PEXT1_HIGHLAGTELEPORT;
 	}
 #endif
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	{
-		extern cvar_t sv_pext_mvdsv_serversideweapon;
-
-		// Cheap 'ktx' detection
-		if (sv_pext_mvdsv_serversideweapon.value && strstr(Cvar_String("qwm_name"), "KTX")) {
-			svs.mvdprotocolextension1 |= MVD_PEXT1_SERVERSIDEWEAPON;
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON2
-			svs.mvdprotocolextension1 |= MVD_PEXT1_SERVERSIDEWEAPON2;
-#endif
-		}
-		else {
-			svs.mvdprotocolextension1 &= ~MVD_PEXT1_SERVERSIDEWEAPON;
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON2
-			svs.mvdprotocolextension1 &= ~MVD_PEXT1_SERVERSIDEWEAPON2;
-#endif
-		}
-
-	}
-#endif
 #ifdef MVD_PEXT1_WEAPONPREDICTION
 	{
 		if (fofs_client_time && fofs_attack_finished && fofs_client_ping) {
@@ -625,18 +609,6 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 		}
 		else {
 			svs.mvdprotocolextension1 &= ~MVD_PEXT1_DEBUG_ANTILAG;
-		}
-	}
-#endif
-#ifdef MVD_PEXT1_DEBUG_WEAPON
-	{
-		extern cvar_t sv_debug_weapons;
-
-		if (sv_debug_weapons.value) {
-			svs.mvdprotocolextension1 |= MVD_PEXT1_DEBUG_WEAPON;
-		}
-		else {
-			svs.mvdprotocolextension1 &= ~MVD_PEXT1_DEBUG_WEAPON;
 		}
 	}
 #endif

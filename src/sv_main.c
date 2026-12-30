@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifndef CLIENTONLY
 #include "qwsvdef.h"
+#include <errno.h>
 
 #ifdef SERVERONLY
 
@@ -30,7 +31,7 @@ qbool       host_everything_loaded;	// true if OnChange() applied to every var, 
 double      curtime;			// not bounded or scaled, shared by local client and server.
 double      realtime;			// affected by pause, you should not use it unless it something like physics and such.
 
-static int  host_hunklevel;
+static size_t host_hunklevel;
 
 #else
 
@@ -123,7 +124,7 @@ cvar_t	sv_kicktop = {"sv_kicktop", "1"};
 
 cvar_t	sv_allowlastscores = {"sv_allowlastscores", "1"};
 
-cvar_t	sv_maxlogsize = {"sv_maxlogsize", "0"};
+cvar_t	sv_maxlogsize = {"sv_maxlogsize", "0", 0, SV_SizeLimitOnChange};
 //bliP: 24/9 ->
 void OnChange_logdir_var (cvar_t *var, char *string, qbool *cancel);
 cvar_t  sv_logdir = {"sv_logdir", ".", 0, OnChange_logdir_var};
@@ -143,6 +144,62 @@ cvar_t	sv_forcespec_onfull = {"sv_forcespec_onfull", "2"};
 cvar_t	sv_maxdownloadrate = {"sv_maxdownloadrate", "0"};
 cvar_t	sv_idlesleep = {"sv_idlesleep", "0"};
 cvar_t	sv_serverinfo_priority = {"sv_serverinfo_priority", SERVERINFO_PRIORITY};
+
+// Read whole units from the string because the cvar's float and int fields
+// lose precision or overflow. Return bytes, or -1 for an invalid limit.
+static int64_t SV_ParseSizeLimit(const cvar_t *var, const char *text)
+{
+	const int unit = var == &sv_maxlogsize ? 1 : 1024;
+	unsigned long long count;
+	char *end;
+	int base;
+
+	if (!text) {
+		return -1;
+	}
+	while (isspace((unsigned char)*text)) {
+		++text;
+	}
+	if (*text == '+') {
+		++text;
+	}
+	if (*text < '0' || *text > '9') {
+		return -1;
+	}
+	// As in Q_atoi, a leading zero alone does not select octal.
+	base = text[0] == '0' && (text[1] == 'x' || text[1] == 'X') ? 16 : 10;
+	errno = 0;
+	count = strtoull(text, &end, base);
+	if (errno == ERANGE || count > (uint64_t)INT64_MAX / unit) {
+		return -1;
+	}
+	if (base == 10 && *end == '.') {
+		// Ignore decimal places, but never let a value like 0.5 disable a limit.
+		++end;
+		end += strspn(end, count ? "0123456789" : "0");
+	}
+	return *end ? -1 : (int64_t)count * unit;
+}
+
+int64_t SV_SizeLimit(const cvar_t *var)
+{
+	int64_t bytes = SV_ParseSizeLimit(var, var->string);
+#ifndef SERVERONLY
+	// Registration can inherit a user-created cvar without calling OnChange.
+	if (bytes < 0) {
+		bytes = SV_ParseSizeLimit(var, var->defaultvalue);
+	}
+#endif
+	return bytes < 0 ? 0 : bytes;
+}
+
+void SV_SizeLimitOnChange(cvar_t *var, char *value, qbool *cancel)
+{
+	if (SV_ParseSizeLimit(var, value) < 0) {
+		Con_Printf("Invalid size for %s, keeping the previous limit\n", var->name);
+		*cancel = true;
+	}
+}
 
 static void OnChange_sv_serverinfo_bytelimit(cvar_t *var, char *value, qbool *cancel)
 {
@@ -208,10 +265,6 @@ cvar_t sv_serveme_fix = { "sv_serveme_fix", "1", CVAR_ROM };
 
 #ifdef FTE_PEXT_FLOATCOORDS
 cvar_t sv_bigcoords = {"sv_bigcoords", "", CVAR_SERVERINFO};
-#endif
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-// Only enabled on KTX mod (see sv_init)
-cvar_t sv_pext_mvdsv_serversideweapon = { "sv_pext_mvdsv_serversideweapon", "1" };
 #endif
 
 cvar_t sv_extlimits = { "sv_extlimits", "2" };
@@ -1162,6 +1215,46 @@ static void SVC_Ping (void)
 	NET_SendPacket (NS_SERVER, 1, &data, net_from);
 }
 
+static unsigned int SV_FTE2Extensions(void)
+{
+	return svs.fteprotocolextensions2 | (SV_EntityCapacityRequiresRD() ? FTE_PEXT2_REPLACEMENTDELTAS : 0);
+}
+
+void SV_SetClientExtension(client_t *client, int protocol, const char *value)
+{
+	unsigned int *extensions;
+	unsigned int supported;
+	const char *name;
+
+	switch (protocol) {
+	case PROTOCOL_VERSION_FTE:
+		extensions = &client->fteprotocolextensions;
+		supported = svs.fteprotocolextensions;
+		name = "FTE";
+		break;
+	case PROTOCOL_VERSION_FTE2:
+		extensions = &client->fteprotocolextensions2;
+		supported = SV_FTE2Extensions();
+		name = "FTE2";
+		break;
+	case PROTOCOL_VERSION_MVD1:
+		extensions = &client->mvdprotocolextensions1;
+		supported = svs.mvdprotocolextension1;
+		name = "MVD1";
+		break;
+	default:
+		return;
+	}
+
+	// A pext reply can only fill in groups missing from connect.
+	if (client->process_pext && *extensions)
+		return;
+
+	*extensions = Q_atoi(value) & supported;
+	if (*extensions)
+		Con_DPrintf("%s extensions: 0x%x\n", name, *extensions);
+}
+
 /*
 =================
 SVC_GetChallenge
@@ -1177,6 +1270,7 @@ static void SVC_GetChallenge (void)
 {
 	int oldest = 0, i;
 	char buf[256], *over;
+	unsigned int fte2 = SV_FTE2Extensions();
 
 	// see if we already have a challenge for this ip
 	for (i = 0 ; i < MAX_CHALLENGES ; i++)
@@ -1220,7 +1314,7 @@ static void SVC_GetChallenge (void)
 
 #ifdef PROTOCOL_VERSION_FTE2
 	//tell the client what fte extensions2 we support
-	if (svs.fteprotocolextensions2 || SV_EntityCapacityRequiresRD())
+	if (fte2)
 	{
 		int lng;
 
@@ -1228,8 +1322,7 @@ static void SVC_GetChallenge (void)
 		memcpy(over, &lng, sizeof(int));
 		over += 4;
 
-		lng = LittleLong(svs.fteprotocolextensions2
-			| (SV_EntityCapacityRequiresRD() ? FTE_PEXT2_REPLACEMENTDELTAS : 0));
+		lng = LittleLong(fte2);
 		memcpy(over, &lng, sizeof(int));
 		over += 4;
 	}
@@ -1581,18 +1674,6 @@ static void SVC_DirectConnect (void)
 	netadr_t adr;
 	edict_t *ent;
 
-#ifdef PROTOCOL_VERSION_FTE
-	unsigned int protextsupported = 0;
-#endif // PROTOCOL_VERSION_FTE
-
-#ifdef PROTOCOL_VERSION_FTE2
-	unsigned int protextsupported2 = 0;
-#endif // PROTOCOL_VERSION_FTE2
-
-#ifdef PROTOCOL_VERSION_MVD1
-	unsigned int mvdext_supported1 = 0;
-#endif
-
 	// check version/protocol
 	if ( !CheckProtocol( Q_atoi( Cmd_Argv( 1 ) ) ) )
 		return; // wrong protocol number
@@ -1608,40 +1689,9 @@ static void SVC_DirectConnect (void)
 	if ( !CheckUserinfo( userinfo, sizeof( userinfo ), Cmd_Argv( 4 ) ) )
 		return; // wrong userinfo
 
-//
-// WARNING: WARNING: WARNING: using Cmd_TokenizeString() so do all Cmd_Argv() above.
-//
-
-	while( !msg_badread )
-	{
-		Cmd_TokenizeString( MSG_ReadStringLine() );
-
-		switch( Q_atoi( Cmd_Argv( 0 ) ) )
-		{
-#ifdef PROTOCOL_VERSION_FTE
-		case PROTOCOL_VERSION_FTE:
-			protextsupported = Q_atoi( Cmd_Argv( 1 ) );
-			Con_DPrintf("Client supports 0x%x fte extensions\n", protextsupported);
-			break;
-#endif // PROTOCOL_VERSION_FTE
-
-#ifdef PROTOCOL_VERSION_FTE2
-		case PROTOCOL_VERSION_FTE2:
-			protextsupported2 = Q_atoi( Cmd_Argv( 1 ) );
-			Con_DPrintf("Client supports 0x%x fte extensions2\n", protextsupported2);
-			break;
-#endif // PROTOCOL_VERSION_FTE2
-
-#ifdef PROTOCOL_VERSION_MVD1
-		case PROTOCOL_VERSION_MVD1:
-			mvdext_supported1 = Q_atoi( Cmd_Argv( 1 ) );
-			Con_DPrintf("Client supports 0x%x mvdsv extensions\n", mvdext_supported1);
-			break;
-#endif
-		}
-	}
-
-	msg_badread = false;
+	// Clear the raw connect arguments before reconnect can expose the
+	// password to the mod's ClientDisconnect callback.
+	Cmd_TokenizeString("");
 
 	spass = vip = rip_vip = spectator = false;
 
@@ -1716,36 +1766,24 @@ static void SVC_DirectConnect (void)
 
 	newcl->userid = SV_GenerateUserID();
 
-#ifdef PROTOCOL_VERSION_FTE
-	newcl->fteprotocolextensions = protextsupported;
-#endif // PROTOCOL_VERSION_FTE
-
-#ifdef PROTOCOL_VERSION_FTE2
-	newcl->fteprotocolextensions2 = protextsupported2;
-	/* A client-supplied mask must not bypass the server's RD setting. */
-	if (!(svs.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) && !SV_EntityCapacityRequiresRD())
-		newcl->fteprotocolextensions2 &= ~FTE_PEXT2_REPLACEMENTDELTAS;
-#endif // PROTOCOL_VERSION_FTE2
-
-#ifdef PROTOCOL_VERSION_MVD1
-	newcl->mvdprotocolextensions1 = mvdext_supported1;
-#endif
+	// Each extension follows the connect line as a protocol/mask pair.
+	// FTE can send a string GUID alongside the numeric extension masks.
+	while (!msg_badread) {
+		Cmd_TokenizeString(MSG_ReadStringLine());
+		SV_SetClientExtension(newcl, Q_atoi(Cmd_Argv(0)), Cmd_Argv(1));
+	}
+	msg_badread = false;
 
 	newcl->_userinfo_ctx_.max      = MAX_CLIENT_INFOS;
 	newcl->_userinfoshort_ctx_.max = MAX_CLIENT_INFOS;
 	Info_Convert(&newcl->_userinfo_ctx_, userinfo);
 
-	// request protocol extensions.
-	if (*Info_Get(&newcl->_userinfo_ctx_, "Qizmo")
-		|| *Info_Get(&newcl->_userinfo_ctx_, "*qtv")
-	)
-	{
-		newcl->process_pext = false; // this whould not work over such proxies.
-	}
-	else
-	{
-		newcl->process_pext = true;
-	}
+	// Cmd_PEXT_f only updates extension masks that are still zero after "connect".
+	// If all three are nonzero, asking the client again would waste a round trip.
+	// Skip "cmd pext" for Qizmo and QTV because they cannot relay it.
+	newcl->process_pext = (!newcl->fteprotocolextensions || !newcl->fteprotocolextensions2 || !newcl->mvdprotocolextensions1)
+		&& !*Info_Get(&newcl->_userinfo_ctx_, "Qizmo")
+		&& !*Info_Get(&newcl->_userinfo_ctx_, "*qtv");
 
 	Netchan_OutOfBandPrint (NS_SERVER, adr, "%c", S2C_CONNECTION);
 
@@ -3137,27 +3175,26 @@ SV_VIPbyPass
 */
 int SV_VIPbyPass (char *pass)
 {
-	qbool use_value = false;
-	int vip_value[MAX_ARGS];
+	tokenizecontext_t ctx;
 	int i;
 
 	if (!vip_password.string[0] || !strcasecmp(vip_password.string, "none"))
 		return 0;
 
-	if (vip_values.string[0]) {
-		use_value = true;
-		// 2VVD: vip_password count may be not equal vip_values count, what we must do in this case?
-		memset((void*)vip_value, 0, sizeof(vip_value));
-		Cmd_TokenizeString(vip_values.string);
-		for (i = 0; i < Cmd_Argc(); i++)
-			vip_value[i] = atoi(Cmd_Argv(i));
+	Cmd_TokenizeStringEx(&ctx, vip_password.string);
+	for (i = 0; i < Cmd_ArgcEx(&ctx); i++) {
+		const char *entry = Cmd_ArgvEx(&ctx, i);
+
+		if (strcmp(entry, pass) || !strcasecmp(entry, "none"))
+			continue;
+
+		if (!vip_values.string[0])
+			return i + 1;
+
+		Cmd_TokenizeStringEx(&ctx, vip_values.string);
+		// A missing level yields an empty string, which atoi converts to zero.
+		return atoi(Cmd_ArgvEx(&ctx, i));
 	}
-
-	Cmd_TokenizeString(vip_password.string);
-
-	for (i = 0; i < Cmd_Argc(); i++)
-		if (!strcmp(Cmd_Argv(i), pass) && strcasecmp(Cmd_Argv(i), "none"))
-			return (use_value ? vip_value[i] : i+1);
 
 	return 0;
 }
@@ -4093,9 +4130,6 @@ void SV_InitLocal (void)
 	}
 	Cvar_Register (&sv_pext_replacementdeltas);
 	OnChange_replacementdeltas(&sv_pext_replacementdeltas, sv_pext_replacementdeltas.string, NULL);
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	Cvar_Register (&sv_pext_mvdsv_serversideweapon);
-#endif
 
 #ifdef FTE_PEXT_TRANS
 	Cvar_Register(&sv_pext_ezquake_verfortrans);
@@ -4194,17 +4228,11 @@ void SV_InitLocal (void)
 #ifdef MVD_PEXT1_HIGHLAGTELEPORT
 	svs.mvdprotocolextension1 |= MVD_PEXT1_HIGHLAGTELEPORT;
 #endif
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	svs.mvdprotocolextension1 |= MVD_PEXT1_SERVERSIDEWEAPON;
-#endif
 #ifdef MVD_PEXT1_WEAPONPREDICTION
 	svs.mvdprotocolextension1 |= MVD_PEXT1_WEAPONPREDICTION;
 #endif
 #ifdef MVD_PEXT1_HIDDEN_MESSAGES
 	svs.mvdprotocolextension1 |= MVD_PEXT1_HIDDEN_MESSAGES;
-#endif
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON2
-	svs.mvdprotocolextension1 |= MVD_PEXT1_SERVERSIDEWEAPON2;
 #endif
 
 	Info_SetValueForStarKey (svs.info, "*version", SERVER_NAME " " SERVER_VERSION, svs.info_size);
@@ -4455,26 +4483,6 @@ void Host_ClearMemory (void)
 	Hunk_FreeToLowMark (host_hunklevel);
 }
 
-//memsize is the recommended amount of memory to use for hunk
-void Host_InitMemory (int memsize)
-{
-	int t;
-
-	if (SV_CommandLineUseMinimumMemory())
-		memsize = MINIMUM_MEMORY;
-
-	if ((t = SV_CommandLineHeapSizeMemoryKB()) != 0 && t + 1 < COM_Argc())
-		memsize = Q_atoi (COM_Argv(t + 1)) * 1024;
-
-	if ((t = SV_CommandLineHeapSizeMemoryMB()) != 0 && t + 1 < COM_Argc())
-		memsize = Q_atoi (COM_Argv(t + 1)) * 1024 * 1024;
-
-	if (memsize < MINIMUM_MEMORY)
-		Sys_Error ("Only %4.1f megs of memory reported, can't execute game", memsize / (float)0x100000);
-
-	Memory_Init (Q_malloc(memsize), memsize);
-}
-
 void Host_Error(char *error, ...)
 {
 	va_list args;
@@ -4486,16 +4494,17 @@ void Host_Error(char *error, ...)
 	SV_Error("%s", message);
 }
 
-void Host_Init (int argc, char **argv, int default_memsize)
+void Host_Init (int argc, char **argv, size_t default_memsize)
 {
-	extern int		hunk_size;
+	size_t memsize;
 	cvar_t			*v;
 
 	srand((unsigned)time(NULL));
 
 	COM_InitArgv (argc, argv);
 
-	Host_InitMemory (default_memsize);
+	memsize = COM_HunkSize(default_memsize);
+	Memory_Init(Q_malloc(memsize), memsize);
 
 	Cbuf_Init ();
 	Cmd_Init ();
@@ -4532,7 +4541,7 @@ void Host_Init (int argc, char **argv, int default_memsize)
 		Cvar_Set(v, v->string);
 	}
 
-	Con_Printf ("%4.1f megabyte heap\n", (float)hunk_size / (1024 * 1024));
+	Con_Printf ("%4.1f megabyte heap\n", (float)memsize / (1024 * 1024));
 	Con_Printf ("QuakeWorld Initialized\n");
 #ifndef	WWW_INTEGRATION
 	Con_Printf ("www authentication disabled (no curl support)\n");
@@ -4706,10 +4715,10 @@ void SV_Write_Log(int sv_log, int level, char *msg)
 	}
 	else
 	{
+		int64_t limit = SV_SizeLimit(&sv_maxlogsize);
+
 		fflush(logs[sv_log].sv_logfile);
-		if ((int)sv_maxlogsize.value &&
-		        (FS_FileLength(logs[sv_log].sv_logfile) > (int)sv_maxlogsize.value))
-		{
+		if (limit && FS_FileLength(logs[sv_log].sv_logfile) > limit) {
 			SV_Logfile(sv_log, true);
 		}
 	}
@@ -4722,7 +4731,10 @@ Sys_compare_by functions for sort files in list
 */
 int Sys_compare_by_date (const void *a, const void *b)
 {
-	return (int)(((file_t *)a)->time - ((file_t *)b)->time);
+	time_t first = ((const file_t *)a)->time;
+	time_t second = ((const file_t *)b)->time;
+
+	return (first > second) - (first < second);
 }
 
 int Sys_compare_by_name (const void *a, const void *b)

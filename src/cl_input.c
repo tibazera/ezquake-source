@@ -146,6 +146,9 @@ kbutton_t in_up, in_down;
 
 int in_impulse;
 
+// What IN_Move added to the moves of the last built command.
+static int device_move[3];
+
 void CL_ClearSessionInput(void)
 {
 	extern float mx, my;
@@ -159,6 +162,7 @@ void CL_ClearSessionInput(void)
 		memset(buttons[i], 0, sizeof(*buttons[i]));
 	in_ar_count = 0;
 	in_impulse = 0;
+	memset(device_move, 0, sizeof(device_move));
 	mx = my = 0;
 }
 
@@ -443,19 +447,22 @@ void IN_FireDown(void)
 	}
 }
 
+// The impulse selected by releasing fire, without changing pending input.
+static int IN_AttackUp_HideImpulse(int impulse)
+{
+	if (CL_INPUT_WEAPONHIDE()) {
+		if (cl_weaponhide_axe.integer) {
+			return 1;
+		}
+		// Prefer shotgun when it has ammo, otherwise axe.
+		return ((cl.stats[STAT_ITEMS] & IT_SHOTGUN) && cl.stats[STAT_SHELLS] >= 1) ? 2 : 1;
+	}
+	return impulse;
+}
+
 static void IN_AttackUp_CommonHide(void)
 {
-	if (CL_INPUT_WEAPONHIDE()) 	{
-		if (cl_weaponhide_axe.integer) 		{
-			// always switch to axe because user wants to
-			in_impulse = 1;
-		}
-		else 		{
-			// performs "weapon 2 1"
-			// that means: if player has shotgun and shells, select shotgun, otherwise select axe
-			in_impulse = ((cl.stats[STAT_ITEMS] & IT_SHOTGUN) && cl.stats[STAT_SHELLS] >= 1) ? 2 : 1;
-		}
-	}
+	in_impulse = IN_AttackUp_HideImpulse(in_impulse);
 }
 
 void IN_FireUp(void)
@@ -1094,26 +1101,25 @@ int MakeChar(int i)
 	return i;
 }
 
-static qbool CL_SmartSpawn(void)
-{
-	return cl_smartspawn.integer && !cl.spectator && (cl.stats[STAT_HEALTH] <= 0);
-}
-
 // Sets the buttons, impulse and angles of cmd and rounds it to what is sent. Consumes no input.
 static void CL_FillMove(usercmd_t *cmd)
 {
 	int i;
-	qbool game_input_active;
-	extern cvar_t allow_scripts;
-
-	// don't allow +attack if console is open
-	// avoids weird problems with prediction
-	game_input_active = (key_dest == key_game);
+	int impulse = in_impulse;
+	qbool game_input_active = (key_dest == key_game);
 
 	// figure button bits
 	if (game_input_active && (in_attack.state & 3)) {
-		// Treat +attack as +jump while player is dead with cl_smartspawn
-		cmd->buttons |= CL_SmartSpawn() ? BUTTON_JUMP : BUTTON_ATTACK;
+		if (cl_smartspawn.integer && !cl.spectator && (cl.stats[STAT_HEALTH] <= 0)) {
+			kbutton_t attack = in_attack;
+
+			cmd->buttons |= BUTTON_JUMP;
+			// Preview the release, including weapon hiding, on a copy.
+			if (KeyUp(&attack))
+				impulse = IN_AttackUp_HideImpulse(impulse);
+		} else {
+			cmd->buttons |= BUTTON_ATTACK;
+		}
 	}
 
 	if (in_jump.state & 3)
@@ -1136,16 +1142,16 @@ static void CL_FillMove(usercmd_t *cmd)
 	// KTPro's KFJump == impulse 156
 	// KTPro's KRJump == impulse 164
 	if (*Info_ValueForKey(cl.serverinfo, "kmod") && (
-		((in_impulse == 156) && (cl.fpd & FPD_LIMIT_YAW || allow_scripts.value < 2)) ||
-		((in_impulse == 164) && (cl.fpd & FPD_LIMIT_PITCH || allow_scripts.value == 0))
+		((impulse == 156) && (cl.fpd & FPD_LIMIT_YAW || allow_scripts.value < 2)) ||
+		((impulse == 164) && (cl.fpd & FPD_LIMIT_PITCH || allow_scripts.value == 0))
 		)
 		) {
 		cmd->impulse = 0;
 		cmd->impulse_pred = 0;
 	}
 	else {
-		cmd->impulse = in_impulse;
-		cmd->impulse_pred = in_impulse;
+		cmd->impulse = impulse;
+		cmd->impulse_pred = impulse;
 	}
 
 	// } shaman RFE 1030281
@@ -1183,23 +1189,22 @@ void CL_FinishMove(usercmd_t* cmd)
 {
 	int ms;
 
+	// Only building a command consumes input; getinputstate must leave it intact.
+	CL_FillMove(cmd);
+
 	if (key_dest != key_game) {
-		// Dropping game input should also drop held fire state so it cannot resume when the console closes.
+		// Held fire must not resume when the console or menu closes.
 		if (in_attack.state & 1)
 			KeyUp_common(&in_attack, NULL_KEY);
 		if (in_attack2.state & 1)
 			KeyUp_common(&in_attack2, NULL_KEY);
 	}
-
-	CL_FillMove(cmd);
-
-	if (key_dest == key_game && (in_attack.state & 3) && CL_SmartSpawn()) {
-		// immediately -attack to prevent shooting
+	else if ((in_attack.state & 3) && cl_smartspawn.integer && !cl.spectator && cl.stats[STAT_HEALTH] <= 0) {
 		IN_AttackUp();
 	}
-	if (in_autohop.state & 1) {
-		in_autohop.state ^= 8; // Toggle Pogo state.
-	}
+
+	if (in_autohop.state & 1)
+		in_autohop.state ^= 8; // Toggle Pogo state once per built command.
 	in_autohop.state &= ~2;
 
 	in_attack.state &= ~2;
@@ -1380,9 +1385,6 @@ static void CL_DropChatButtons(usercmd_t *cmd)
 	chat_buttons_pending = CL_MaskChatButtons(cmd);
 }
 
-// What IN_Move (mouse, joystick) added to the moves of the last built command.
-static int device_move[3];
-
 static short CL_AddMove(short move, int add)
 {
 	return (short)bound(-32768, move + add, 32767);
@@ -1409,7 +1411,7 @@ float CL_PendingCmd(usercmd_t *cmd)
 		cmd->forwardmove = cmd->sidemove = cmd->upmove = 0;
 	}
 
-	if (cl_easyaircontrol.value && !(cl.onground) && !(cl.waterlevel >= 2) && cl.standby)
+	if (cl_easyaircontrol.value && !cl.onground && cl.waterlevel < 2 && cl.standby)
 		CL_EasyAirControl(cmd);
 
 	if ((movevars.safestrafe > 0 || cl_safestrafe.value > 0) && !cl.spectator) {

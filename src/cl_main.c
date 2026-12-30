@@ -93,7 +93,6 @@ void CL_QWURL_ProcessChallenge(const char *parameters);
 void Inlay_Update(void);
 
 // cl_input.c
-void onchange_pext_serversideweapon(cvar_t* var, char* value, qbool* cancel);
 void onchange_hud_performance_average(cvar_t* var, char* value, qbool* cancel);
 
 #ifdef MVD_PEXT1_HIDDEN_MESSAGES
@@ -132,9 +131,6 @@ cvar_t  cl_download_csprogs = { "cl_download_csprogs", "1", CVAR_ARCHIVE | CVAR_
 #endif
 cvar_t  cl_pext_warndemos = { "cl_pext_warndemos", "1", CVAR_NOTFROMSERVER }; // if set, user will be warned when saving demos that are not backwards compatible
 cvar_t  cl_pext_lagteleport = { "cl_pext_lagteleport", "1", CVAR_NOTFROMSERVER }; // server-side adjustment of yaw angle through teleports
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-cvar_t  cl_pext_serversideweapon = { "cl_pext_serversideweapon", "0", CVAR_NOTFROMSERVER, onchange_pext_serversideweapon }; // server-side weapon selection
-#endif
 #ifdef FTE_PEXT_CSQC
 cvar_t  cl_pext_ezcsqc = { "cl_pext_ezcsqc", "1" }; // native CSQC/EZCSQC weapon and projectile prediction
 cvar_t  cl_ezcsqc_debug = { "cl_ezcsqc_debug", "0" }; // print native CSQC/EZCSQC parser diagnostics
@@ -214,7 +210,6 @@ cvar_t	cl_chatsound = {"s_chat_custom", "1"};
 cvar_t	cl_confirmquit = {"cl_confirmquit", "0"}; // , CVAR_INIT
 cvar_t	cl_fakename = {"cl_fakename", ""};
 cvar_t	cl_fakename_suffix = {"cl_fakename_suffix", ": "};
-cvar_t	qizmo_dir = {"qizmo_dir", "qizmo", CVAR_NOTFROMSERVER};
 cvar_t	qwdtools_dir = {"qwdtools_dir", "qwdtools", CVAR_NOTFROMSERVER};
 void OnChangeColorForcing (cvar_t *var, char *value, qbool *cancel);
 void OnChangeDemoTeamplay (cvar_t *var, char *value, qbool *cancel);
@@ -309,9 +304,6 @@ cvar_t cl_debug_antilag_ghost   = { "cl_debug_antilag_ghost", "0" };
 cvar_t cl_debug_antilag_self    = { "cl_debug_antilag_self", "0" };
 cvar_t cl_debug_antilag_lines   = { "cl_debug_antilag_lines", "0" };
 cvar_t cl_debug_antilag_send    = { "cl_debug_antilag_send", "0" };
-
-// weapon-switching debugging
-cvar_t cl_debug_weapon_view     = { "cl_debug_weapon_view", "0" };
 
 /// persistent client state
 clientPersistent_t	cls;
@@ -610,12 +602,6 @@ unsigned int CL_SupportedMVDExtensions1(void)
 #ifdef MVD_PEXT1_HIGHLAGTELEPORT
 	if (cl_pext_lagteleport.integer & 1) {
 		extensions_supported |= MVD_PEXT1_HIGHLAGTELEPORT;
-	}
-#endif
-
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	if (cl_pext_serversideweapon.integer) {
-		extensions_supported |= MVD_PEXT1_SERVERSIDEWEAPON;
 	}
 #endif
 
@@ -1710,6 +1696,16 @@ void CL_ConnectionlessPacket (void)
 				break;
 			}
 			Netchan_Setup(NS_CLIENT, &cls.netchan, net_from, cls.qport, 0);
+			if (!cls.demoplayback) {
+				// Servers discard sequence 0 as a duplicate, so send "new" as sequence 1.
+				// QWD playback also calls Netchan_Setup and can replay this reply.
+				// Old QWDs without an initial dem_set start at 0. Starting them at 1
+				// shifts both the command and delta_sequence into the next frame.
+				// Prediction then repeats an acknowledged command and classic entity
+				// deltas can reference the wrong base frame.
+				cls.netchan.outgoing_sequence = 1;
+				CL_WriteSetDemoMessage();
+			}
 			MSG_WriteChar (&cls.netchan.message, clc_stringcmd);
 			MSG_WriteString (&cls.netchan.message, "new");
 			cls.state = ca_connected;
@@ -1821,7 +1817,7 @@ void CL_ConnectionlessPacket (void)
 // Handles playback of demos, on top of NET_ code
 qbool CL_GetMessage (void) 
 {
-	CL_CheckQizmoCompletion ();
+	CL_CheckQWDToolsCompletion ();
 
 	if (cls.demoplayback)
 		return CL_GetDemoMessage();
@@ -2132,7 +2128,6 @@ static void CL_InitLocal(void)
 	Cvar_SetCurrentGroup(CVAR_GROUP_DEMO);
 	Cvar_Register(&cl_demospeed);
 	Cvar_Register(&cl_demoPingInterval);
-	Cvar_Register(&qizmo_dir);
 	Cvar_Register(&qwdtools_dir);
 	Cvar_Register(&demo_getpings);
 	Cvar_Register(&demo_autotrack);
@@ -2200,9 +2195,6 @@ static void CL_InitLocal(void)
 #ifdef MVD_PEXT1_HIGHLAGTELEPORT
 	Cvar_Register(&cl_pext_lagteleport);
 #endif
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	Cvar_Register(&cl_pext_serversideweapon);
-#endif
 #ifdef FTE_PEXT_CSQC
 	Cvar_Register(&cl_pext_ezcsqc);
 	Cvar_Register(&cl_ezcsqc_debug);
@@ -2260,9 +2252,6 @@ static void CL_InitLocal(void)
 	Cvar_Register(&cl_debug_antilag_self);
 	Cvar_Register(&cl_debug_antilag_lines);
 	Cvar_Register(&cl_debug_antilag_send);
-
-	// debugging weapons
-	Cvar_Register(&cl_debug_weapon_view);
 
 	snprintf(st, sizeof(st), "ezQuake %i", REVISION);
 
@@ -2545,10 +2534,12 @@ static double CL_MinFrameTime (void)
 
 	if ((cls.state == ca_disconnected) || (Minimized && !cls.download))
 	{
-		if (cl_maxfps_menu.value >= 30)
+		if (cl_maxfps_menu.value >= 30) {
 			return 1 / cl_maxfps_menu.value;
-		else
-			return 1 / (r_displayRefresh.autoString ? atoi(r_displayRefresh.autoString) : 30.0);
+		}
+
+		fps = r_displayRefresh.autoString ? atoi(r_displayRefresh.autoString) : 0;
+		return 1.0 / (fps > 0 ? fps : 30.0);
 	}
 
 	if (cls.demoplayback)

@@ -23,6 +23,8 @@
 
 #include "hash.h"
 
+int64_t VFS_SeekPosition(int64_t current, int64_t length, int64_t offset, int whence);
+
 //=================================
 // Quake filesystem
 //=================================
@@ -34,8 +36,8 @@ typedef struct {
 	struct searchpath_s *search;
 	int             index;
 	char            rawname[MAX_OSPATH];
-	int             offset;
-	int             len;
+	int64_t         offset;
+	int64_t         len;
 } flocation_t;
 
 typedef struct {
@@ -44,9 +46,7 @@ typedef struct {
 	void	(*BuildHash)(void *handle);
 	// Returns true if found. hashedresult may be NULL.
 	qbool	(*FindFile)(void *handle, flocation_t *loc, const char *name, void *hashedresult);
-	// Reads the entire file.
-	void	(*ReadFile)(void *handle, flocation_t *loc, char *buffer);
-	int		(*EnumerateFiles)(void *handle, char *match, int (*func)(char *, int, void *), void *parm);
+	int		(*EnumerateFiles)(void *handle, char *match, sys_enum_cb_t func, void *parm);
 
 	// Returns a handle to a new pak or path.
 	void	*(*OpenNew)(vfsfile_t *file, const char *desc);
@@ -57,8 +57,9 @@ typedef struct {
 typedef struct searchpath_s
 {
 	searchpathfuncs_t *funcs;
+	qbool index_incomplete;	// Probe this root by name even on an index miss.
 	qbool copyprotected;	// don't allow downloads from here.
-	qbool istemporary;
+	unsigned int mount;		// differs for every directory or archive mounted
 	void *handle;
 	struct searchpath_s *next;
 } searchpath_t;
@@ -76,8 +77,16 @@ typedef struct {
 
 } vfsosfile_t;
 
+// Size and times of an open file, the times in seconds as time() gives them
+typedef struct {
+	int64_t size;
+	int64_t mtime;
+	int64_t ctime; // last status change, or the creation time on Windows
+} vfsosstate_t;
+
 vfsfile_t *FS_OpenTemp(void);
 vfsfile_t *VFSOS_Open(const char *osname, char *mode);
+qbool VFSOS_GetState(vfsfile_t *file, vfsosstate_t *state);
 
 extern searchpathfuncs_t osfilefuncs;
 
@@ -90,7 +99,7 @@ extern searchpathfuncs_t osfilefuncs;
 typedef struct
 {
 	char	name[MAX_QPATH];
-	int		filepos, filelen;
+	int64_t	filepos, filelen;
 } packfile_t;
 
 extern searchpathfuncs_t packfilefuncs;
@@ -100,35 +109,11 @@ extern searchpathfuncs_t packfilefuncs;
 //===========================
 #ifdef WITH_ZIP
 extern searchpathfuncs_t zipfilefuncs;
-void *FSZIP_LoadFromVFS(vfsfile_t *file, const char *desc, qbool (*accept)(const char *name, unsigned long size));
+void *FSZIP_LoadFromVFS(vfsfile_t *file, const char *desc, qbool (*accept)(const char *name, int64_t size));
 // Rebuilds the entry table in place. The caller must unlink the archive and
 // flush its filesystem index first. Open VFS streams remain valid.
-qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, unsigned long size));
+qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, int64_t size));
 #endif // WITH_ZIP
-
-//=============================
-// TCP Support - VFS Functions
-//=============================
-int VFSTCP_ReadBytes (struct vfsfile_s *file, void *buffer, int bytestoread, vfserrno_t *err);
-int VFSTCP_WriteBytes (struct vfsfile_s *file, const void *buffer, int bytestowrite);
-int VFSTCP_Seek (struct vfsfile_s *file, unsigned long pos, int whence);
-unsigned long VFSTCP_Tell (struct vfsfile_s *file);
-unsigned long VFSTCP_GetLen (struct vfsfile_s *file);
-void VFSTCP_Close (struct vfsfile_s *file);
-void VFSTCP_Tick(void);
-vfsfile_t *FS_OpenTCP(char *name);
-
-//=====================
-// GZIP (*.gz) Support
-//=====================
-#ifdef WITH_ZLIB
-extern searchpathfuncs_t gzipfilefuncs;
-#endif // WITH_ZLIB
-
-//=====================
-// TAR (*.tar) Support
-//=====================
-extern searchpathfuncs_t tarfilefuncs;
 
 //=====================
 // Memory Mapped files
@@ -136,26 +121,11 @@ extern searchpathfuncs_t tarfilefuncs;
 vfsfile_t *FSMMAP_OpenVFS(void *buf, size_t buf_len);
 qbool FSMMAP_IsMemoryMapped(vfsfile_t* file);
 
-//=====================
-// Doomwad Support
-//=====================
-#ifdef DOOMWADS
-extern searchpathfuncs_t doomwadfilefuncs;
-#endif //DOOMWADS
-
-// FS_FLocateFile return type.
-typedef enum
-{
-	FSLFRT_IFFOUND,			// return true if file found, false if not found.
-	FSLFRT_LENGTH,			// return file length if found, -1 if not found.
-	FSLFRT_DEPTH_OSONLY,	// return depth (no paks), 0x7fffffff if not found.
-	FSLFRT_DEPTH_ANYPATH	// return depth, 0x7fffffff if not found.
-} FSLF_ReturnType_e;
-
 void FS_FlushFSHash(void);
-int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc);
+qbool FS_FLocateFile(const char *filename, flocation_t *loc);
 qbool FS_FileInGameDir(const char *filename);
 vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir);
+vfsfile_t *FS_OpenGameOverrideLocated(const char *filename, qbool *in_gamedir, fs_location_t *location);
 qbool FS_GameDirFromGameParm(void);
 
 #endif /* __VFS_H__ */

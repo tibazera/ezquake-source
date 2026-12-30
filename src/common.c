@@ -21,7 +21,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "common.h"
+#include <ctype.h>
 #include <limits.h>
+#include <stdint.h>
 #include <sys/stat.h>
 
 #ifdef _WIN32
@@ -31,7 +33,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #else
 #include <errno.h>
 #include <stdio.h>
-#include <unistd.h>
 #endif
 
 #include "quakedef.h"
@@ -341,140 +342,6 @@ void COM_ForceExtensionEx (char *path, char *extension, size_t path_size)
 		return; // seems we succeed
 
 	Com_Printf ("Failed to force extension %s for %s\n", extension, path); // its good to know about failure
-}
-
-//
-// Get the path of a temporary directory.
-// Returns length of the path or negative value if error.
-//
-int COM_GetTempDir(char *buf, int bufsize)
-{
-	int returnval = 0;
-#ifdef WIN32
-	returnval = GetTempPath (bufsize, buf);
-
-	if (returnval > bufsize || returnval == 0) {
-		return -1;
-	}
-#else // UNIX
-	char *tmp;
-	if (!(tmp = getenv ("TMPDIR")))
-		tmp = P_tmpdir; // defined at <stdio.h>
-
-	returnval = strlen (tmp);
-
-	if (returnval > bufsize || returnval == 0) {
-		return -1;
-	}
-
-	strlcpy (buf, tmp, bufsize);
-#endif // WIN32
-
-	return returnval;
-}
-
-qbool COM_WriteToUniqueTempFileVFS(char* path, int path_buffer_size, const char* ext, vfsfile_t* input)
-{
-	size_t bytes = VFS_GETLEN(input);
-	byte* buffer = Q_malloc(bytes);
-	vfserrno_t err;
-	qbool result;
-
-	if (!buffer) {
-		return false;
-	}
-	result = VFS_READ(input, buffer, (int)bytes, &err) == (int)bytes;
-	VFS_SEEK(input, 0, SEEK_SET);
-
-	if (result) {
-		result = COM_WriteToUniqueTempFile(path, path_buffer_size, ext, buffer, bytes);
-	}
-	Q_free(buffer);
-	return result;
-}
-
-//
-// Get a unique temp filename.
-// Returns negative value on failure.
-//
-qbool COM_WriteToUniqueTempFile(char *path, int path_buffer_size, const char* ext, const byte* buffer, size_t bytes)
-{
-	char temp_path[MAX_OSPATH];
-
-	if (ext == NULL) {
-		ext = "";
-	}
-
-	// Get the path to temporary directory
-	if (COM_GetTempDir(temp_path, sizeof(temp_path)) < 0) {
-		return false;
-	}
-
-#ifdef _WIN32
-	{
-		GUID guid;
-		char* dot = "";
-
-		dot = (ext[0] && ext[0] != '.' ? "." : "");
-
-		if (path_buffer_size < MAX_PATH) {
-			return false;
-		}
-
-		if (CoCreateGuid(&guid) == S_OK) {
-			if (path_buffer_size > snprintf(path, path_buffer_size, "%s\\%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X%s%s", temp_path, guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7], dot, ext)) {
-				FS_WriteFile_2(path, buffer, (int)bytes);
-				return true;
-			}
-		}
-
-		return false;
-	}
-#else
-	{
-		int fd = 0;
-		strlcat(path, "/ezquakeXXXXXX", path_buffer_size);
-		if (ext[0]) {
-			int ext_len = 0;
-
-			if (ext[0] != '.') {
-				strlcat(path, ".", path_buffer_size);
-				strlcat(path, ext, path_buffer_size);
-				ext_len = strlen(ext) + 1;
-			}
-			else {
-				strlcat(path, ext, path_buffer_size);
-				ext_len = strlen(ext);
-			}
-			fd = mkstemps(path, ext_len);
-		}
-		else {
-			fd = mkstemp(path);
-		}
-
-		if (fd < 0) {
-			return false;
-		}
-
-		while (bytes > 0) {
-			ssize_t written = write(fd, buffer, bytes);
-
-			if (written < 0) {
-				if (errno == EINTR) {
-					continue;
-				}
-				close(fd);
-				unlink(path);
-				return false;
-			}
-			buffer += written;
-			bytes -= written;
-		}
-
-		close(fd);
-		return true;
-	}
-#endif
 }
 
 qbool COM_FileExists (char *path)
@@ -795,6 +662,47 @@ char *COM_Argv(int arg)
 	}
 
 	return com_argv[arg];
+}
+
+// -mem takes precedence over -heapsize and -minmemory, regardless of order.
+size_t COM_HunkSize(size_t default_size)
+{
+	int arg = COM_CheckParm(cmdline_param_host_memory_mb);
+	size_t unit = 1024 * 1024;
+	size_t size = default_size;
+
+	if (!arg) {
+		arg = COM_CheckParm(cmdline_param_host_memory_kb);
+		unit = 1024;
+	}
+	if (arg) {
+		const char *value = COM_Argv(arg + 1);
+		const char *digits;
+		char *end;
+		unsigned long long count;
+		int base;
+
+		while (isspace((unsigned char)*value)) {
+			++value;
+		}
+		// Like Q_atoi, accept an optional plus before 0x and keep leading zeroes decimal.
+		digits = *value == '+' ? value + 1 : value;
+		base = digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X') ? 16 : 10;
+		errno = 0;
+		count = strtoull(value, &end, base);
+		if (value == end || *value == '-' || *end || errno == ERANGE || count > PTRDIFF_MAX / unit) {
+			Sys_Error("Invalid size for %s: %s", COM_Argv(arg), value);
+		}
+		size = (size_t)count * unit;
+	}
+	else if (COM_CheckParm(cmdline_param_host_memory_minimum)) {
+		size = MINIMUM_MEMORY;
+	}
+
+	if (size < MINIMUM_MEMORY) {
+		Sys_Error("Only %4.1f megs of memory reported, can't execute game", size / (float)0x100000);
+	}
+	return size;
 }
 
 void COM_ClearArgv(int arg)

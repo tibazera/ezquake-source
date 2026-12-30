@@ -22,6 +22,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifndef CLIENTONLY
 #include "qwsvdef.h"
+#include <limits.h>
 #ifdef USE_PR2
 #include "vm_local.h"
 #endif
@@ -31,6 +32,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 static void SV_ClientDownloadComplete(client_t* cl);
+static void Cmd_StopDownload_f(void);
 
 #ifdef SV_HAS_CSQC
 extern cvar_t sv_csqc_progname;
@@ -72,10 +74,6 @@ cvar_t sv_voip_record = {"sv_voip_record", "0"};
 cvar_t sv_voip_echo = {"sv_voip_echo", "0"};
 #endif
 
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-static qbool SV_ClientExtensionWeaponSwitch(client_t* cl);
-#endif
-
 #ifdef MVD_PEXT1_DEBUG
 typedef struct {
 	int msec;
@@ -87,22 +85,12 @@ typedef struct {
 static struct {
 	antilag_client_info_t antilag_clients[MAX_CLIENTS];
 } debug_info;
-
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-static void SV_DebugServerSideWeaponScript(client_t* cl, int best_impulse);
-static void SV_DebugServerSideWeaponInstruction(client_t* cl);
-#endif
-cvar_t sv_debug_weapons = { "sv_debug_weapons", "0" };
 #endif
 
 // These don't need any protocol extensions
 cvar_t sv_debug_usercmd = { "sv_debug_usercmd", "0" };
 cvar_t sv_debug_antilag = { "sv_debug_antilag", "0" };
 
-
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-static void SV_UserSetWeaponRank(client_t* cl, const char* new_wrank);
-#endif
 static void SV_DebugClientCommand(byte playernum, const usercmd_t* cmd, int dropnum_);
 
 extern	vec3_t	player_mins;
@@ -465,6 +453,15 @@ static void Cmd_New_f (void)
 	// we can be connected now, announce it, and possibly login
 	if (!sv_client->rip_vip)
 	{
+		// Ask the client to send "new" again so its reply acknowledges this packet
+		// and gives us a ping sample. With ACK 0, PlayerCheckPing would use server
+		// uptime as the ping and could force the player into spectator mode.
+		if (!sv_client->spectator && (int)sv_maxping.value && !sv_client->netchan.incoming_acknowledged) {
+			MSG_WriteByte (&sv_client->netchan.message, svc_stufftext);
+			MSG_WriteString (&sv_client->netchan.message, "cmd new\n");
+			return;
+		}
+
 		if (sv_client->state == cs_preconnected)
 		{
 			// get highest VIP level
@@ -1430,7 +1427,10 @@ void SV_NextChunkedDownload(int chunknum, int percent, int chunked_download_numb
 {
 #define CHUNKSIZE 1024
 	char buffer[CHUNKSIZE];
-	int i;
+	byte data[1 + (sizeof("\\chunk") - 1) + 4 + 1 + 4 + CHUNKSIZE];
+	sizebuf_t *msg, msg_oob;
+	int64_t offset;
+	int bytes;
 	int maxchunks = bound(1, (int)sv_downloadchunksperframe.value, 30);
 
 	sv_client->file_percent = bound(0, percent, 100); //bliP: file percent
@@ -1449,41 +1449,40 @@ void SV_NextChunkedDownload(int chunknum, int percent, int chunked_download_numb
 		if (sv_client->datagram.cursize + CHUNKSIZE+5+50 > sv_client->datagram.maxsize)
 			return;	//choked!
 
-	if (VFS_SEEK(sv_client->download, chunknum*CHUNKSIZE, SEEK_SET))
-		return; // FIXME: ERROR of some kind
+	offset = (int64_t)chunknum * CHUNKSIZE;
+	if (offset >= sv_client->downloadsize) {
+		return;
+	}
+	bytes = (int)min(CHUNKSIZE, sv_client->downloadsize - offset);
+	if (VFS_SEEK(sv_client->download, offset, SEEK_SET) ||
+		VFS_READ(sv_client->download, buffer, bytes, NULL) != bytes) {
+		Cmd_StopDownload_f();
+		return;
+	}
+	if (bytes < CHUNKSIZE) {
+		memset(buffer + bytes, 0, CHUNKSIZE - bytes);
+	}
 
-	i = VFS_READ(sv_client->download, buffer, CHUNKSIZE, NULL);
+	if (sv_client->download_chunks_perframe) {
+		msg = &msg_oob;
 
-	if (i > 0)
-	{
-		byte data[1+ (sizeof("\\chunk")-1) + 4 + 1 + 4 + CHUNKSIZE]; // byte + (sizeof("\\chunk")-1) + long + byte + long + CHUNKSIZE
-		sizebuf_t *msg, msg_oob;
+		SZ_Init(&msg_oob, data, sizeof(data));
 
-		if (sv_client->download_chunks_perframe)
-		{
-			msg = &msg_oob;
-
-			SZ_Init (&msg_oob, data, sizeof(data));
-
-			MSG_WriteByte(msg, A2C_PRINT);
-			SZ_Write(msg, "\\chunk", sizeof("\\chunk")-1);
-			MSG_WriteLong(msg, chunked_download_number); // return back, so they sure what it proper chunk
-		}
-		else
-			msg = &sv_client->datagram;
-
-		if (i != CHUNKSIZE)
-			memset(buffer+i, 0, CHUNKSIZE-i);
-
-		MSG_WriteByte(msg, svc_download);
-		MSG_WriteLong(msg, chunknum);
-		SZ_Write(msg, buffer, CHUNKSIZE);
-
-		if (sv_client->download_chunks_perframe)
-			Netchan_OutOfBand (NS_SERVER, sv_client->netchan.remote_address, msg->cursize, msg->data);
+		MSG_WriteByte(msg, A2C_PRINT);
+		SZ_Write(msg, "\\chunk", sizeof("\\chunk") - 1);
+		// Echo the transfer ID so the client can match the chunk.
+		MSG_WriteLong(msg, chunked_download_number);
 	}
 	else {
-		; // FIXME: EOF/READ ERROR
+		msg = &sv_client->datagram;
+	}
+
+	MSG_WriteByte(msg, svc_download);
+	MSG_WriteLong(msg, chunknum);
+	SZ_Write(msg, buffer, CHUNKSIZE);
+
+	if (sv_client->download_chunks_perframe) {
+		Netchan_OutOfBand(NS_SERVER, sv_client->netchan.remote_address, msg->cursize, msg->data);
 	}
 
 	sv_client->download_chunks_perframe++;
@@ -1529,7 +1528,17 @@ static void Cmd_NextDownload_f (void)
 		r = tmp;
 
 	Con_DPrintf("Downloading: %d", r);
-	r = VFS_READ(sv_client->download, buffer, r, NULL);
+	if (r > 0) {
+		r = VFS_READ(sv_client->download, buffer, r, NULL);
+		if (r <= 0) {
+			SV_ClientDownloadComplete(sv_client);
+			ClientReliableWrite_Begin(sv_client, svc_download, 4);
+			ClientReliableWrite_Short(sv_client, -1);
+			ClientReliableWrite_Byte(sv_client, 0);
+			SV_DownloadNextFile();
+			return;
+		}
+	}
 	Con_DPrintf(" => %d, total: %d => %d", r, sv_client->downloadsize, sv_client->downloadcount);
 	ClientReliableWrite_Begin (sv_client, svc_download, 6 + r);
 	ClientReliableWrite_Short (sv_client, r);
@@ -1619,8 +1628,8 @@ static void SV_NextUpload (void)
 
 	if (sv_client->upload)
 	{
-		int pos = ftell(sv_client->upload);
-		if (pos == -1 || (sv_client->remote_snap && (pos + size) > (int)sv_maxuploadsize.value))
+		int64_t pos = FS_FileTell(sv_client->upload);
+		if (pos < 0 || (sv_client->remote_snap && pos > (int64_t)sv_maxuploadsize.value - size))
 		{
 			msg_readcount += size;
 			SV_CancelUpload();
@@ -1901,7 +1910,12 @@ static void Cmd_Download_f(void)
 		sv_client->download = FS_OpenVFS(name, "rb", FS_GAME);
 	}
 	if (sv_client->download) {
-		sv_client->downloadsize = VFS_GETLEN(sv_client->download);
+		int64_t size = VFS_GETLEN(sv_client->download);
+		if (size < 0 || size > INT_MAX) {
+			SV_ClientDownloadComplete(sv_client);
+			goto deny_download;
+		}
+		sv_client->downloadsize = (int)size;
 	}
 
 	// if not techlogin, perform extra check to block .pak maps
@@ -1937,7 +1951,6 @@ static void Cmd_Download_f(void)
 	}
 #endif
 
-	Cmd_NextDownload_f ();
 	Sys_Printf ("Downloading %s to %s\n", name, sv_client->name);
 
 	//bliP: download info/download url ->
@@ -1962,6 +1975,7 @@ static void Cmd_Download_f(void)
 	}
 	//<-
 
+	Cmd_NextDownload_f();
 	return;
 
 deny_download:
@@ -1992,8 +2006,6 @@ deny_download:
 Cmd_DemoDownload_f
 ==================
 */
-static void Cmd_StopDownload_f(void);
-
 static void Cmd_DemoDownload_f(void)
 {
 	int		i, num;
@@ -3502,67 +3514,26 @@ void SV_DisableClientsCSQC(void)
 #endif
 
 /*
- * Parse protocol extensions which supported by client.
- * This is workaround for the proxy case, like: qwfwd. We can't use it in case of qizmo thought.
+ * Parse protocol extensions supported by the client.
+ * This is a workaround for proxies such as QWFWD that omit extension
+ * masks from the connect packet. It does not work with Qizmo.
  */
 void Cmd_PEXT_f(void)
 {
 	int idx;
-	int proto_ver, proto_value;
 
 	if (!sv_client->process_pext)
 		return; // sorry, we do not expect it right now.
 
-	sv_client->process_pext = false;
-
-	for ( idx = 1; idx < Cmd_Argc(); )
-	{
-		proto_ver   = Q_atoi(Cmd_Argv(idx++));
-		proto_value = Q_atoi(Cmd_Argv(idx++));
-
-		switch( proto_ver )
-		{
-#ifdef PROTOCOL_VERSION_FTE
-		case PROTOCOL_VERSION_FTE:
-			// do not reset it.
-			if (!sv_client->fteprotocolextensions)
-			{
-				sv_client->fteprotocolextensions = proto_value & svs.fteprotocolextensions;
-				if (sv_client->fteprotocolextensions)
-					Con_DPrintf("PEXT: Client supports 0x%x fte extensions\n", sv_client->fteprotocolextensions);
-			}
-			break;
-#endif // PROTOCOL_VERSION_FTE
-
-#ifdef PROTOCOL_VERSION_FTE2
-		case PROTOCOL_VERSION_FTE2:
-			// do not reset it.
-			if (!sv_client->fteprotocolextensions2)
-			{
-				sv_client->fteprotocolextensions2 = proto_value & (svs.fteprotocolextensions2
-					| (SV_EntityCapacityRequiresRD() ? FTE_PEXT2_REPLACEMENTDELTAS : 0));
-				if (sv_client->fteprotocolextensions2)
-					Con_DPrintf("PEXT: Client supports 0x%x fte extensions2\n", sv_client->fteprotocolextensions2);
-			}
-			break;
-#endif // PROTOCOL_VERSION_FTE2
-
-#ifdef PROTOCOL_VERSION_MVD1
-		case PROTOCOL_VERSION_MVD1:
-			if (!sv_client->mvdprotocolextensions1)
-			{
-				sv_client->mvdprotocolextensions1 = proto_value & svs.mvdprotocolextension1;
-				if (sv_client->mvdprotocolextensions1)
-					Con_DPrintf("PEXT: Client supports 0x%x mvdsv extensions\n", sv_client->mvdprotocolextensions1);
-			}
-			break;
-#endif
-		}
+	for (idx = 1; idx + 1 < Cmd_Argc(); idx += 2) {
+		SV_SetClientExtension(sv_client, Q_atoi(Cmd_Argv(idx)), Cmd_Argv(idx + 1));
 	}
 
-	// we are ready for new command now.
-	MSG_WriteByte (&sv_client->netchan.message, svc_stufftext);
-	MSG_WriteString (&sv_client->netchan.message, "cmd new\n");
+	sv_client->process_pext = false;
+
+	// Cmd_New_f paused signon to request these extensions. Now that we have
+	// the reply, calling it directly saves a round trip for "cmd new".
+	Cmd_New_f();
 }
 
 #if defined(SERVERONLY) && defined(WWW_INTEGRATION)
@@ -4384,285 +4355,6 @@ FIXME
 	}
 }
 
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-typedef struct ssw_info_s {
-	int impulse_set;
-	int hide_weapon;
-	int best_weapon;
-	qbool hiding;
-	qbool firing;
-} ssw_info_t;
-
-// Ranks best weapon for player
-void SV_ServerSideWeaponRank(client_t* client, int* best_weapon, int* best_impulse, int* hide_weapon, int* hide_impulse)
-{
-	entvars_t* ent = client->edict->v;
-	int i;
-	int items = (int)ent->items;
-	int weapon = (int)ent->weapon;
-	int shells = (int)ent->ammo_shells;
-	int nails = (int)ent->ammo_nails;
-	int rockets = (int)ent->ammo_rockets;
-	int cells = (int)ent->ammo_cells;
-
-	if (client->weaponswitch_hide == 2 && shells > 0) {
-		*hide_weapon = IT_SHOTGUN;
-		*hide_impulse = 2;
-	}
-	else if (client->weaponswitch_hide == 1) {
-		*hide_weapon = IT_AXE;
-		*hide_impulse = 1;
-	}
-	else {
-		*hide_weapon = 0;
-		*hide_impulse = 0;
-	}
-
-	// Default to staying on the current weapon, regardless of ammo
-	*best_weapon = weapon;
-	*best_impulse = 0;
-
-	for (i = 0; i < sizeof(client->weaponswitch_priority) / sizeof(client->weaponswitch_priority[0]); ++i) {
-		switch (client->weaponswitch_priority[i]) {
-			case 0:
-				// end of list
-				return;
-			case 1:
-				if (items & IT_AXE) {
-					*best_weapon = IT_AXE;
-					*best_impulse = 1;
-					return;
-				}
-				break;
-			case 2:
-				if ((items & IT_SHOTGUN) && shells > 0) {
-					*best_weapon = IT_SHOTGUN;
-					*best_impulse = 2;
-					return;
-				}
-				break;
-			case 3:
-				if ((items & IT_SUPER_SHOTGUN) && shells > 1) {
-					*best_weapon = IT_SUPER_SHOTGUN;
-					*best_impulse = 3;
-					return;
-				}
-				break;
-			case 4:
-				if ((items & IT_NAILGUN) && nails > 0) {
-					*best_weapon = IT_NAILGUN;
-					*best_impulse = 4;
-					return;
-				}
-				break;
-			case 5:
-				if ((items & IT_SUPER_NAILGUN) && nails > 1) {
-					*best_weapon = IT_SUPER_NAILGUN;
-					*best_impulse = 5;
-					return;
-				}
-				break;
-			case 6:
-				if ((items & IT_GRENADE_LAUNCHER) && rockets > 0) {
-					*best_weapon = IT_GRENADE_LAUNCHER;
-					*best_impulse = 6;
-					return;
-				}
-				break;
-			case 7:
-				if ((items & IT_ROCKET_LAUNCHER) && rockets > 0) {
-					*best_weapon = IT_ROCKET_LAUNCHER;
-					*best_impulse = 7;
-					return;
-				}
-				break;
-			case 8:
-				if ((items & IT_LIGHTNING) && cells > 0) {
-					*best_weapon = IT_LIGHTNING;
-					*best_impulse = 8;
-					return;
-				}
-				break;
-		}
-	}
-
-	return;
-}
-
-static void SV_NotifyUserOfBestWeapon(client_t* sv_client, int new_impulse)
-{
-	char stuffcmd_buffer[64];
-
-	strlcpy(stuffcmd_buffer, va("//mvdsv_ssw %d %d\n", sv_client->weaponswitch_sequence_set, new_impulse), sizeof(stuffcmd_buffer));
-
-	ClientReliableWrite_Begin(sv_client, svc_stufftext, 2 + strlen(stuffcmd_buffer));
-	ClientReliableWrite_String(sv_client, stuffcmd_buffer);
-}
-
-static void SV_ExecuteServerSideWeaponForgetOrder(client_t* sv_client, int best_impulse, int hide_impulse)
-{
-	char new_wrank[16] = { 0 };
-
-	SV_DebugServerSideWeaponScript(sv_client, best_impulse);
-	SV_NotifyUserOfBestWeapon(sv_client, best_impulse);
-
-	// Over-write the list sent with the result
-	{
-		if (Info_Get(&sv_client->_userinfo_ctx_, "dev")[0] == '1') {
-			SV_ClientPrintf(sv_client, PRINT_HIGH, "Best: %d, forgetorder enabled\n", best_impulse);
-		}
-	}
-	sv_client->weaponswitch_priority[0] = best_impulse;
-	sv_client->weaponswitch_priority[1] = (hide_impulse == 1 || best_impulse == 2 ? 1 : 2);
-	sv_client->weaponswitch_priority[2] = (sv_client->weaponswitch_priority[1] != 1 ? 1 : 0);
-	sv_client->weaponswitch_priority[3] = 0;
-
-	new_wrank[0] = '0' + best_impulse;
-	if (hide_impulse) {
-		new_wrank[1] = '0' + hide_impulse;
-		if (hide_impulse == 2) {
-			new_wrank[2] = '1';
-		}
-	}
-	else {
-		new_wrank[1] = '2';
-		new_wrank[2] = '1';
-	}
-
-	SV_UserSetWeaponRank(sv_client, new_wrank);
-}
-
-static void SV_ExecuteServerSideWeaponHideOnDeath(client_t* sv_client, int hide_impulse, int hide_weapon)
-{
-	char new_wrank[16] = { 0 };
-
-	if (sv_client->edict->v->health > 0.0f || !sv_client->weaponswitch_hide_on_death) {
-		return;
-	}
-
-	// might not have general hiding enabled...
-	hide_impulse = (hide_impulse == 1 ? 1 : 2);
-	hide_weapon = (hide_impulse == 1 ? IT_AXE : IT_SHOTGUN);
-	new_wrank[0] = (hide_impulse == 1 ? '1' : '2');
-	new_wrank[1] = (hide_impulse == 1 ? '0' : '1');
-	sv_client->weaponswitch_priority[0] = (hide_impulse == 1 ? 1 : 2);
-	sv_client->weaponswitch_priority[1] = (hide_impulse == 1 ? 1 : 2);
-	sv_client->weaponswitch_priority[2] = 0;
-
-	SV_DebugServerSideWeaponScript(sv_client, hide_impulse);
-	SV_NotifyUserOfBestWeapon(sv_client, hide_impulse);
-	SV_UserSetWeaponRank(sv_client, new_wrank);
-
-	if (Info_Get(&sv_client->_userinfo_ctx_, "dev")[0] == '1' && sv_client->edict->v->weapon != hide_weapon) {
-		SV_ClientPrintf(sv_client, PRINT_HIGH, "Hiding on death: %d\n", hide_impulse);
-	}
-}
-
-static void SV_ServerSideWeaponLogic_PrePostThink(client_t* sv_client, ssw_info_t* ssw)
-{
-	entvars_t* ent = sv_client->edict->v;
-	qbool dev_trace = (Info_Get(&sv_client->_userinfo_ctx_, "dev")[0] == '1');
-
-	ssw->firing = (ent->button0 != 0);
-
-	if ((sv_client->mvdprotocolextensions1 & MVD_PEXT1_SERVERSIDEWEAPON) && sv_client->weaponswitch_enabled) {
-		int best_impulse, hide_impulse;
-		qbool switch_to_best_weapon = false;
-		int mode = sv_client->weaponswitch_mode;
-
-		// modes: 0 immediately choose best, 1 preselect (wait until fire), 2 immediate if firing
-		// mode 2 = "preselect(1) when not holding +attack, else immediate(0)"
-		if (mode == 2) {
-			mode = (ssw->firing ? 0 : 1);
-		}
-		switch_to_best_weapon = sv_client->weaponswitch_pending && (mode == 0 || ssw->firing) && (ent->health >= 1.0f);
-
-		SV_ServerSideWeaponRank(sv_client, &ssw->best_weapon, &best_impulse, &ssw->hide_weapon, &hide_impulse);
-
-		ssw->hiding = (sv_client->weaponswitch_wasfiring && !ssw->firing && hide_impulse);
-		sv_client->weaponswitch_wasfiring |= ssw->firing;
-
-		if (switch_to_best_weapon && sv_client->weaponswitch_forgetorder) {
-			SV_ExecuteServerSideWeaponForgetOrder(sv_client, best_impulse, hide_impulse);
-		}
-		SV_ExecuteServerSideWeaponHideOnDeath(sv_client, hide_impulse, ssw->hide_weapon);
-
-		if (!ent->impulse) {
-			if (switch_to_best_weapon) {
-				if (best_impulse && ent->weapon != ssw->best_weapon) {
-					SV_DebugServerSideWeaponScript(sv_client, best_impulse);
-
-					if (dev_trace) {
-						SV_ClientPrintf(sv_client, PRINT_HIGH, "Switching to best weapon: %d\n", best_impulse);
-					}
-
-					ent->impulse = best_impulse;
-					ssw->impulse_set = 2;
-				}
-				else {
-					sv_client->weaponswitch_pending = false;
-				}
-			}
-			else if (ssw->hiding) {
-				if (ent->weapon != ssw->hide_weapon) {
-					if (dev_trace) {
-						SV_ClientPrintf(sv_client, PRINT_HIGH, "Hiding: %d\n", hide_impulse);
-					}
-					ent->impulse = hide_impulse;
-					ssw->impulse_set = 1;
-				}
-				else {
-					sv_client->weaponswitch_pending = false;
-				}
-			}
-		}
-		else {
-			if (dev_trace) {
-				SV_ClientPrintf(sv_client, PRINT_HIGH, "Non-wp impulse: %f\n", ent->impulse);
-			}
-		}
-		sv_client->weaponswitch_pending &= (ent->health >= 1.0f);
-	}
-}
-
-static void SV_ServerSideWeaponLogic_PostPostThink(client_t* sv_client, ssw_info_t* ssw)
-{
-	entvars_t* ent = sv_client->edict->v;
-	qbool dev_trace = (Info_Get(&sv_client->_userinfo_ctx_, "dev")[0] == '1');
-
-	if (ssw->impulse_set) {
-		qbool hide_failed = (ssw->impulse_set == 1 && ent->weapon != ssw->hide_weapon);
-		qbool pickbest_failed = (ssw->impulse_set == 2 && ent->weapon != ssw->best_weapon);
-		qbool failure = (hide_failed || pickbest_failed);
-
-		ent->impulse = 0;
-
-		if (dev_trace) {
-			if (failure) {
-				SV_ClientPrintf(sv_client, PRINT_HIGH, "... %s failed, will try again\n", ssw->impulse_set == 1 ? "hide" : "pickbest");
-			}
-			else {
-				SV_ClientPrintf(sv_client, PRINT_HIGH, "... %s successful, stopping\n", ssw->impulse_set == 1 ? "hide" : "pickbest");
-			}
-		}
-
-		sv_client->weaponswitch_pending &= failure;
-	}
-	if (ssw->hiding && ent->weapon == ssw->hide_weapon) {
-		if (dev_trace) {
-			SV_ClientPrintf(sv_client, PRINT_HIGH, "Hide successful\n");
-		}
-		sv_client->weaponswitch_wasfiring = false;
-	}
-	else if (!(ssw->hiding || ssw->firing)) {
-		if (sv_client->weaponswitch_wasfiring && dev_trace) {
-			SV_ClientPrintf(sv_client, PRINT_HIGH, "No longer firing...\n");
-		}
-		sv_client->weaponswitch_wasfiring = false;
-	}
-}
-#endif
-
 /*
 ===========
 SV_PostRunCmd
@@ -4673,17 +4365,9 @@ void SV_PostRunCmd(void)
 {
 	vec3_t originalvel;
 	qbool onground;
-	// run post-think
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	ssw_info_t ssw = { 0 };
-#endif
 
 	if (!sv_client->spectator)
 	{
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-		SV_ServerSideWeaponLogic_PrePostThink(sv_client, &ssw);
-#endif
-
 		onground = (int) sv_player->v->flags & FL_ONGROUND;
 		pr_global_struct->time = sv.time;
 		pr_global_struct->self = EDICT_TO_PROG(sv_player);
@@ -4704,10 +4388,6 @@ void SV_PostRunCmd(void)
 			SV_RunNQNewmis ();
 		else
 			SV_RunNewmis ();
-
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-		SV_ServerSideWeaponLogic_PostPostThink(sv_client, &ssw);
-#endif
 	}
 	else
 	{
@@ -4716,26 +4396,6 @@ void SV_PostRunCmd(void)
 		PR_GameClientPostThink(1);
 	}
 }
-
-/*
-SV_UserSetWeaponRank
-Sets wrank userinfo for mods to pick best weapon based on user's preferences
-*/
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-static void SV_UserSetWeaponRank(client_t* cl, const char* new_wrank)
-{
-	char old_wrank[128] = { 0 };
-	strlcpy(old_wrank, Info_Get(&cl->_userinfo_ctx_, "w_rank"), sizeof(old_wrank));
-	if (strcmp(old_wrank, new_wrank)) {
-		Info_Set(&cl->_userinfo_ctx_, "w_rank", new_wrank);
-		ProcessUserInfoChange(cl, "w_rank", old_wrank);
-
-		if (Info_Get(&cl->_userinfo_ctx_, "dev")[0] == '1') {
-			SV_ClientPrintf(cl, PRINT_HIGH, "Setting new w_rank: %s\n", new_wrank);
-		}
-	}
-}
-#endif
 
 // SV_RotateCmd
 // Rotates client command so a high-ping player can better control direction as they exit teleporters on high-ping
@@ -4807,21 +4467,7 @@ static void SV_ExecuteClientMove(client_t* cl, usercmd_t oldest, usercmd_t oldcm
 		}
 	}
 	SV_DebugClientCommand(playernum, &newcmd, 0);
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	{
-		// This is necessary to interrupt LG/SNG where the firing takes place inside animation frames
-		if (sv_client->weaponswitch_enabled && sv_client->weaponswitch_pending && !sv_client->edict->v->impulse) {
-			sv_client->edict->v->impulse = 255;
-			SV_RunCmd(&newcmd, false, false);
-			sv_client->edict->v->impulse = 0;
-		}
-		else {
-			SV_RunCmd(&newcmd, false, false);
-		}
-	}
-#else
 	SV_RunCmd(&newcmd, false, false);
-#endif
 
 	SV_PostRunCmd();
 }
@@ -4887,108 +4533,6 @@ static void SV_DebugWriteServerAntilagPositions(client_t* cl, int present)
 	}
 }
 #endif // MVD_PEXT1_DEBUG_ANTILAG
-
-#ifdef MVD_PEXT1_DEBUG_WEAPON
-static void SV_DebugWriteWeaponScript(byte playernum, qbool server_side, int items, byte shells, byte nails, byte rockets, byte cells, byte choice, const char* weaponlist)
-{
-	if (sv_debug_weapons.value >= 1) {
-		mvdhidden_block_header_t header;
-
-		// Write out immediately
-		header.type_id = (server_side ? mvdhidden_usercmd_weapons_ss : mvdhidden_usercmd_weapons);
-		header.length = LittleLong(10 + strlen(weaponlist) + 1);
-
-		if (MVDWrite_HiddenBlockBegin(sizeof_mvdhidden_block_header_t_range0 + header.length)) {
-			MVD_SZ_Write(&header.length, sizeof(header.length));
-			MVD_SZ_Write(&header.type_id, sizeof(header.type_id));
-			MVD_SZ_Write(&playernum, sizeof(playernum));
-			MVD_SZ_Write(&items, sizeof(items));
-			MVD_SZ_Write(&shells, sizeof(shells));
-			MVD_SZ_Write(&nails, sizeof(nails));
-			MVD_SZ_Write(&rockets, sizeof(rockets));
-			MVD_SZ_Write(&cells, sizeof(cells));
-			MVD_SZ_Write(&choice, sizeof(choice));
-			MVD_SZ_Write(weaponlist, strlen(weaponlist) + 1);
-		}
-	}
-}
-
-static void SV_DebugClientSideWeaponScript(client_t* cl)
-{
-	byte playernum = cl - svs.clients;
-	int items = LittleLong(MSG_ReadLong());
-	byte shells = MSG_ReadByte();
-	byte nails = MSG_ReadByte();
-	byte rockets = MSG_ReadByte();
-	byte cells = MSG_ReadByte();
-	byte choice = MSG_ReadByte();
-	const char* weaponlist = MSG_ReadString();
-
-	SV_DebugWriteWeaponScript(playernum, false, items, shells, nails, rockets, cells, choice, weaponlist);
-}
-
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-static void SV_DebugServerSideWeaponInstruction(client_t* cl)
-{
-	if (sv_debug_weapons.value >= 1) {
-		mvdhidden_block_header_t header;
-
-		// Write out immediately
-		header.type_id = mvdhidden_usercmd_weapon_instruction;
-		header.length = sizeof_mvdhidden_usercmd_weapon_instruction;
-
-		if (MVDWrite_HiddenBlockBegin(sizeof_mvdhidden_block_header_t_range0 + header.length)) {
-			byte playernum = cl - svs.clients;
-			byte flags = 0;
-			int sequence_set = cl->weaponswitch_sequence_set;
-			int mode = cl->weaponswitch_mode;
-			byte weaponlist[10] = { 0 };
-
-			flags |= (cl->weaponswitch_pending ? MVDHIDDEN_SSWEAPON_PENDING : 0);
-			flags |= (cl->weaponswitch_hide == 1 ? MVDHIDDEN_SSWEAPON_HIDE_AXE : (cl->weaponswitch_hide == 2 ? MVDHIDDEN_SSWEAPON_HIDE_SG : 0));
-			flags |= (cl->weaponswitch_hide_on_death ? MVDHIDDEN_SSWEAPON_HIDEONDEATH : 0);
-			flags |= (cl->weaponswitch_wasfiring ? MVDHIDDEN_SSWEAPON_WASFIRING : 0);
-			flags |= (cl->weaponswitch_enabled ? MVDHIDDEN_SSWEAPON_ENABLED : 0);
-			flags |= (cl->weaponswitch_forgetorder ? MVDHIDDEN_SSWEAPON_FORGETORDER : 0);
-
-			memcpy(weaponlist, cl->weaponswitch_priority, min(10, sizeof(cl->weaponswitch_priority)));
-
-			MVD_SZ_Write(&header.length, sizeof(header.length));
-			MVD_SZ_Write(&header.type_id, sizeof(header.type_id));
-			MVD_SZ_Write(&playernum, sizeof(playernum));
-			MVD_SZ_Write(&flags, sizeof(flags));
-			MVD_SZ_Write(&sequence_set, sizeof(sequence_set));
-			MVD_SZ_Write(&mode, sizeof(mode));
-			MVD_SZ_Write(weaponlist, sizeof(weaponlist));
-		}
-	}
-}
-
-static void SV_DebugServerSideWeaponScript(client_t* cl, int best_impulse)
-{
-	if (sv_debug_weapons.value >= 1) {
-		char old_wrank[128] = { 0 };
-		char encoded[128] = { 0 };
-		char* w;
-		char* o;
-		entvars_t* ent = cl->edict->v;
-
-		strlcpy(old_wrank, Info_Get(&cl->_userinfo_ctx_, "w_rank"), sizeof(old_wrank));
-
-		w = old_wrank;
-		o = encoded;
-		while (*w) {
-			*o = (*w - '0');
-			++w;
-			++o;
-		}
-
-		SV_DebugWriteWeaponScript(cl - svs.clients, true, ent->items, ent->ammo_shells, ent->ammo_nails, ent->ammo_rockets, ent->ammo_cells, best_impulse, encoded);
-	}
-}
-#endif
-
-#endif // MVD_PEXT1_DEBUG_WEAPON
 
 #ifdef SV_HAS_CSQC
 // sendevent argument value type codes delivered to the mod via qcrequestarg;
@@ -5516,23 +5060,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 					}
 				}
 			}
-			else if (type == clc_mvd_debug_type_weapon) {
-				SV_DebugClientSideWeaponScript(cl);
-			}
 			else {
 				Con_Printf("SV_ReadClientMessage: unknown debug message type %d\n", type);
-				SV_DropClient(cl);
-				return;
-			}
-			break;
-		}
-#endif
-
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-		case clc_mvd_weapon:
-		{
-			if (!SV_ClientExtensionWeaponSwitch(cl)) {
-				Con_Printf("SV_ClientExtensionWeaponSwitch: corrupt data string\n");
 				SV_DropClient(cl);
 				return;
 			}
@@ -5696,97 +5225,6 @@ void SV_ExecuteClientMessage (client_t *cl)
 #endif
 }
 
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-static qbool SV_ClientExtensionWeaponSwitch(client_t* cl)
-{
-	int flags = MSG_ReadByte();
-	int weap = 0, w = 0;
-	qbool write = true;
-	int sequence_set = cl->netchan.incoming_sequence;
-	int weapon_hide_selection = 0;
-	byte new_selections[MAX_WEAPONSWITCH_OPTIONS] = { 0 };
-	char new_wrank[MAX_WEAPONSWITCH_OPTIONS + 1] = { 0 };
-	int wrank_index = 0;
-
-	if (flags == -1) {
-		return false;
-	}
-
-	// This might be a duplicate that should be ignored
-	if (flags & clc_mvd_weapon_forget_ranking) {
-		int age = MSG_ReadByte();
-
-		if (age < 0) {
-			return false;
-		}
-
-		sequence_set = cl->netchan.incoming_sequence - age;
-
-		write = (sequence_set > cl->weaponswitch_sequence_set);
-	}
-
-	while ((weap = MSG_ReadByte()) > 0) {
-		if (flags & clc_mvd_weapon_full_impulse) {
-			if (weap && write && w < MAX_WEAPONSWITCH_OPTIONS) {
-				// only add 1-8 to the wrank weapon preference string...
-				if (weap >= 1 && weap <= 8 && wrank_index < MAX_WEAPONSWITCH_OPTIONS) {
-					new_wrank[wrank_index++] = '0' + weap;
-				}
-				new_selections[w++] = weap;
-			}
-		}
-		else {
-			int weap1 = (weap >> 4) & 15;
-			int weap2 = (weap & 15);
-
-			weap1 = bound(0, weap1, 9);
-			weap2 = bound(0, weap2, 9);
-
-			if (weap1 && write && w < MAX_WEAPONSWITCH_OPTIONS) {
-				new_wrank[w] = '0' + weap1;
-				new_selections[w++] = weap1;
-			}
-			if (weap1 && weap2 && write && w < MAX_WEAPONSWITCH_OPTIONS) {
-				new_wrank[w] = '0' + weap2;
-				new_selections[w++] = weap2;
-			}
-
-			if (!weap1 || !weap2) {
-				break;
-			}
-		}
-	}
-	if (flags & clc_mvd_weapon_hide_axe) {
-		weapon_hide_selection = 1;
-	}
-	else if (flags & clc_mvd_weapon_hide_sg) {
-		weapon_hide_selection = 2;
-	}
-
-	if (weap < 0) {
-		return false;
-	}
-
-	cl->weaponswitch_enabled = (flags & clc_mvd_weapon_switching);
-	if (write) {
-		cl->weaponswitch_sequence_set = sequence_set;
-		cl->weaponswitch_forgetorder = (flags & clc_mvd_weapon_forget_ranking);
-		cl->weaponswitch_mode = (flags & (clc_mvd_weapon_mode_presel | clc_mvd_weapon_mode_iffiring));
-		cl->weaponswitch_hide = weapon_hide_selection;
-		cl->weaponswitch_hide_on_death = (flags & clc_mvd_weapon_reset_on_death);
-		memcpy(cl->weaponswitch_priority, new_selections, sizeof(new_selections));
-		SV_DebugServerSideWeaponInstruction(cl);
-
-		if (!cl->weaponswitch_forgetorder) {
-			SV_UserSetWeaponRank(cl, new_wrank);
-		}
-	}
-	cl->weaponswitch_pending |= write;
-	cl->weaponswitch_sequence_set = sequence_set;
-	return true;
-}
-#endif // MVD_PEXT1_SERVERSIDEWEAPON
-
 /*
 ==============
 SV_UserInit
@@ -5819,9 +5257,6 @@ void SV_UserInit (void)
 	Cvar_Register (&sv_voip_record);
 #endif
 
-#ifdef MVD_PEXT1_DEBUG
-	Cvar_Register(&sv_debug_weapons);
-#endif
 	Cvar_Register(&sv_debug_antilag);
 	Cvar_Register(&sv_debug_usercmd);
 }

@@ -24,6 +24,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "cvar.h"
 #endif
 
+#include <inttypes.h>
 #include <limits.h>
 
 typedef struct cnode_s {
@@ -620,7 +621,7 @@ static void CM_LoadEntities (byte *buffer, int length)
 		map_entitystring = NULL;
 		return;
 	}
-	map_entitystring = (char *) Hunk_AllocName (length + 1, loadname);
+	map_entitystring = (char *) Hunk_AllocName ((size_t)length + 1, loadname);
 	memcpy (map_entitystring, buffer, length);
 	map_entitystring[length] = '\0';
 }
@@ -1190,7 +1191,7 @@ static void CM_LoadPhysicsNormals(byte *physnormals, int len_physnormals)
 		char extfile[MAX_OSPATH];
 		int extfilesize = 0;
 		void* data = NULL;
-		int mark;
+		size_t mark;
 
 		mark = Hunk_LowMark();
 		snprintf(extfile, sizeof(extfile), "maps/%s.qpn", loadname);
@@ -1324,7 +1325,7 @@ static qbool CM_ExpandPVS(size_t matrixbytes, cm_vispolicy_t policy)
 }
 
 /* Called once per map. Buffers do not allocate during visibility queries. */
-static void CM_AllocPVSBuffers(int rowbytes)
+static void CM_AllocPVSBuffers(size_t rowbytes)
 {
 	map_pvs_novis = (byte *)Hunk_AllocName(rowbytes, "novis");
 	memset(map_pvs_novis, 0xff, rowbytes);
@@ -1348,7 +1349,7 @@ static void CM_BuildPVS(byte *visdata, int vis_len, cm_vispolicy_t policy)
 	map_vis_rowlongs = map_vis_rowbytes / 4;
 	map_vis_matrixbytes = rowbytes * visleafs;
 	expand = CM_ExpandPVS(map_vis_matrixbytes, policy);
-	CM_AllocPVSBuffers(map_vis_rowbytes);
+	CM_AllocPVSBuffers(rowbytes);
 
 	map_visdata = NULL;
 	map_vislength = vis_len;
@@ -1367,9 +1368,7 @@ static void CM_BuildPVS(byte *visdata, int vis_len, cm_vispolicy_t policy)
 	}
 
 	if (expand) {
-		if (map_vis_matrixbytes > INT_MAX)
-			Host_Error("CM_BuildPVS: expanded visibility exceeds allocator limit");
-		map_pvs = (byte *)Hunk_AllocName((int)map_vis_matrixbytes, "pvs");
+		map_pvs = (byte *)Hunk_AllocName(map_vis_matrixbytes, "pvs");
 		for (i = 0; i < visleafs; i++) {
 			offset = map_leafs[i + 1].visofs;
 			memcpy(map_pvs + (size_t)i * rowbytes,
@@ -1402,7 +1401,7 @@ static void CM_BuildPHS (cm_vispolicy_t policy)
 		return;
 	}
 
-	map_phs = (byte *) Hunk_AllocName ((int)map_vis_matrixbytes, "phs");
+	map_phs = (byte *) Hunk_AllocName (map_vis_matrixbytes, "phs");
 	scan = map_pvs;
 	dest = (unsigned *)map_phs;
 	for (i = 0; i < visleafs; i++, dest += map_vis_rowlongs, scan += map_vis_rowbytes)
@@ -1424,7 +1423,7 @@ static void CM_BuildPHS (cm_vispolicy_t policy)
 				index1 = (j<<3) + k;
 				if (index1 >= visleafs)
 					continue;
-				src = (unsigned *)map_pvs + index1 * map_vis_rowlongs;
+				src = (unsigned *)map_pvs + (size_t)index1 * map_vis_rowlongs;
 				for (l = 0; l < map_vis_rowlongs; l++)
 					dest[l] |= src[l];
 			}
@@ -1515,15 +1514,16 @@ static vfsfile_t *CM_OpenMap(char *name, dheader_t *header)
 
 static qbool CM_CheckLumps(vfsfile_t *vf, dheader_t *header)
 {
-	long long filesize = VFS_GETLEN(vf);
+	int64_t filesize = VFS_GETLEN(vf);
 	int i;
 
 	for (i = 0; i < HEADER_LUMPS; i++) {
 		lump_t *lump = &header->lumps[i];
 
-		if (lump->fileofs < 0 || lump->filelen < 0 || (long long)lump->fileofs + lump->filelen > filesize)
+		if (lump->fileofs < 0 || lump->filelen < 0 || (int64_t)lump->fileofs + lump->filelen > filesize)
 		{
-			Con_Printf("Invalid BSP lump %d position, ofs: %d, len: %d, filelen: %lld\n", i, lump->fileofs, lump->filelen, filesize);
+			Con_Printf("Invalid BSP lump %d position, ofs: %d, len: %d, filelen: %" PRId64 "\n",
+				i, lump->fileofs, lump->filelen, filesize);
 			return false;
 		}
 	}
@@ -1865,11 +1865,11 @@ int Mod_BSPX_FindDataEnd(vfsfile_t *vf)
 	dheader_t header;
 	bspx_header_t xheader;
 	bspx_lump_t xlump;
-	unsigned long len;
+	int64_t len;
 	int filesize, end, xofs, numlumps, i;
 
 	len = VFS_GETLEN(vf);
-	if (len > INT_MAX) {
+	if (len < 0 || len > INT_MAX) {
 		return -1;
 	}
 	filesize = (int)len;
@@ -1974,12 +1974,15 @@ static bspx_lump_t* CM_LoadBSPX(vfsfile_t *vf, dheader_t *header, bspx_header_t 
 {
 	bspx_lump_t* lump;
 	int xofs;
-	int read, lumpssize, filesize;
+	int read, lumpssize;
+	int64_t filesize = VFS_GETLEN(vf);
 
-	filesize = VFS_GETLEN(vf);
+	if (filesize < 0 || filesize > INT_MAX) {
+		return NULL;
+	}
 
 	// find end of last lump
-	xofs = CM_BSPX_FindOffset(header, filesize);
+	xofs = CM_BSPX_FindOffset(header, (int)filesize);
 	if (xofs < 0) {
 		return NULL;
 	}
@@ -2013,7 +2016,7 @@ static bspx_lump_t* CM_LoadBSPX(vfsfile_t *vf, dheader_t *header, bspx_header_t 
 		return NULL;
 	}
 
-	if (!CM_BSPX_LoadLumps(lump, xheader->numlumps, filesize)) {
+	if (!CM_BSPX_LoadLumps(lump, xheader->numlumps, (int)filesize)) {
 		return NULL;
 	}
 

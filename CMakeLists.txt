@@ -143,6 +143,10 @@ else()
         add_compile_options("-Werror=string-plus-int")
     endif()
 
+    if(UNIX AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+        add_compile_definitions(_FILE_OFFSET_BITS=64)
+    endif()
+
     # Const-preserving strchr and friends; _DEFAULT_SOURCE keeps the implicit defaults
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_compile_definitions(_ISOC23_SOURCE _DEFAULT_SOURCE)
@@ -218,10 +222,10 @@ set(common_headers
         ${SOURCE_DIR}/sizebuf.h
         ${SOURCE_DIR}/version.h
         ${SOURCE_DIR}/vfs.h
-        ${SOURCE_DIR}/vfs_tar.h
         ${SOURCE_DIR}/zone.h
 )
 set(common
+        ${SOURCE_DIR}/sys_dir.c
         ${SOURCE_DIR}/cmd.c
         ${SOURCE_DIR}/cmodel.c
         ${SOURCE_DIR}/com_msg.c
@@ -242,12 +246,9 @@ set(common
         ${SOURCE_DIR}/sha3.c
         ${SOURCE_DIR}/sizebuf.c
         ${SOURCE_DIR}/version.c
-        ${SOURCE_DIR}/vfs_doomwad.c
-        ${SOURCE_DIR}/vfs_gzip.c
         ${SOURCE_DIR}/vfs_mmap.c
         ${SOURCE_DIR}/vfs_os.c
         ${SOURCE_DIR}/vfs_pak.c
-        ${SOURCE_DIR}/vfs_tar.c
         ${SOURCE_DIR}/vfs_tcp.c
         ${SOURCE_DIR}/vfs_zip.c
         ${SOURCE_DIR}/zone.c
@@ -1180,6 +1181,13 @@ target_compile_definitions(unezquake PRIVATE
         IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS
 )
 
+include(FetchContent)
+FetchContent_Declare(libqwz
+    GIT_REPOSITORY https://github.com/osm/libqwz.git
+    GIT_TAG v1.0.0
+)
+FetchContent_MakeAvailable(libqwz)
+
 target_link_libraries(unezquake PRIVATE
         $<$<BOOL:${RENDERER_MODERN_OPENGL}>:shaders_modern>
         $<$<BOOL:${RENDERER_CLASSIC_OPENGL}>:shaders_classic>
@@ -1187,6 +1195,7 @@ target_link_libraries(unezquake PRIVATE
         documentation
         emoticon_resources
         git_version
+        qwz
 
         ${CMAKE_DL_LIBS}
 

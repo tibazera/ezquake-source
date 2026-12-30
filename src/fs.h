@@ -19,11 +19,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef __FS_H__
 #define __FS_H__
 
+#include <stdint.h>
+
 #ifdef WITH_ZLIB
 #include "zlib.h"
-#endif
-#ifdef WITH_ZIP
-#include "unzip.h"
 #endif
 
 void FS_InitModuleFS (void);
@@ -52,11 +51,10 @@ typedef enum {
 typedef struct vfsfile_s {
 	int (*ReadBytes) (struct vfsfile_s *file, void *buffer, int bytestoread, vfserrno_t *err);
 	int (*WriteBytes) (struct vfsfile_s *file, const void *buffer, int bytestowrite);
-	int (*Seek) (struct vfsfile_s *file, unsigned long pos, int whence);	// Returns 0 on sucess, -1 otherwise
-	unsigned long (*Tell) (struct vfsfile_s *file);
-	unsigned long (*GetLen) (struct vfsfile_s *file);	// Could give some lag
-	void (*Close) (struct vfsfile_s *file);
-	void (*Flush) (struct vfsfile_s *file);
+	int (*Seek) (struct vfsfile_s *file, int64_t pos, int whence);	// Returns 0 on success, -1 otherwise
+	int64_t (*Tell) (struct vfsfile_s *file);
+	int64_t (*GetLen) (struct vfsfile_s *file);	// Could give some lag
+	qbool (*Close) (struct vfsfile_s *file);
 	qbool seekingisabadplan;
 	qbool copyprotected;							// File found was in a pak
 } vfsfile_t;
@@ -68,24 +66,33 @@ typedef enum {
 	FS_GAME_OVERRIDE, // Read a loose home, profile or game override before FS_GAME.
 } relativeto_t;
 
+// Tells which copy of a file was opened. Two equal ids that are not empty
+// stand for the same loose file, unchanged by its size and times, or for the
+// same entry of an archive that stayed mounted.
+typedef struct {
+	char id[MAX_OSPATH + 96];
+} fs_location_t;
+
 // mostly analogs for stdio functions
-void 			VFS_CLOSE  (struct vfsfile_s *vf);
-unsigned long	VFS_TELL   (struct vfsfile_s *vf);
-unsigned long	VFS_GETLEN (struct vfsfile_s *vf);
-int				VFS_SEEK   (struct vfsfile_s *vf, unsigned long pos, int whence);
+qbool			VFS_CLOSE  (struct vfsfile_s *vf); // Always releases the file, even on failure.
+int64_t			VFS_TELL   (struct vfsfile_s *vf);
+int64_t			VFS_GETLEN (struct vfsfile_s *vf);
+int				VFS_SingleReadSize(vfsfile_t *vf);
+int				VFS_SEEK   (struct vfsfile_s *vf, int64_t pos, int whence);
 int				VFS_READ   (struct vfsfile_s *vf, void *buffer, int bytestoread, vfserrno_t *err);
+qbool			VFS_ReadExact(vfsfile_t *file, void *buffer, size_t size);
 int				VFS_WRITE  (struct vfsfile_s *vf, const void *buffer, int bytestowrite);
-void			VFS_FLUSH  (struct vfsfile_s *vf);
+qbool			VFS_WriteExact(vfsfile_t *file, const void *buffer, size_t size);
 char		   *VFS_GETS   (struct vfsfile_s *vf, char *buffer, int buflen);
 				// return null terminated string
 
 void			VFS_TICK   (void);  // fill in/out our internall buffers
 									// (do read/write on socket)
-vfsfile_t      *VFS_Filter(const char *filename, vfsfile_t *handle);
 qbool			VFS_COPYPROTECTED(struct vfsfile_s *vf);
 
 // some general function to open VFS file, except TCP
 vfsfile_t *FS_OpenVFS(const char *filename, char *mode,relativeto_t relativeto);
+vfsfile_t *FS_OpenVFSLocated(const char *filename, relativeto_t relativeto, fs_location_t *location);
 qbool FS_FormatOSPath(char *out, size_t size, const char *format, ...);
 vfsfile_t *FS_OpenGameConfig(const char *path, const char **search_path);
 vfsfile_t *FS_OpenInstalledGameFile(const char *path, const char **search_path, qbool *refused);
@@ -94,14 +101,12 @@ vfsfile_t *FS_OpenInstalledGameFile(const char *path, const char **search_path, 
 vfsfile_t *FS_OpenTCP(char *name);
 
 typedef enum {
-	FS_LOAD_NONE     = 1,
 	FS_LOAD_FILE_PAK = 2,
 	FS_LOAD_FILE_PK3 = 4,
 	FS_LOAD_FILE_PK4 = 8,
-	FS_LOAD_FILE_DOOMWAD = 16,
 	FS_LOAD_FROM_PAKLST = 32,
 	FS_LOAD_FILE_ALL = FS_LOAD_FILE_PAK | FS_LOAD_FILE_PK3
-		| FS_LOAD_FILE_PK4 | FS_LOAD_FILE_DOOMWAD | FS_LOAD_FROM_PAKLST,
+		| FS_LOAD_FILE_PK4 | FS_LOAD_FROM_PAKLST,
 } FS_Load_File_Types;
 
 void FS_AddGameDirectory (char *dir, FS_Load_File_Types loadstuff);
@@ -115,83 +120,24 @@ extern qbool filesystemchanged;
 // GZIP & ZIP De/compression
 
 #if defined(WITH_ZLIB) && !defined(SERVERONLY)
-int FS_GZipPack (char *source_path,
-				  char *destination_path,
-				  qbool overwrite);
-
-int FS_GZipUnpack (char *source_path,		// The path to the compressed source file.
-					char *destination_path, // The destination file path.
-					qbool overwrite);		// Overwrite the destination file if it exists?
-
+// Both operations refuse to overwrite an existing destination.
+int FS_GZipPack(char *source_path, char *destination_path);
+int FS_GZipUnpack(char *source_path, char *destination_path);
 void* FS_GZipUnpackToMemory(char* source_path, size_t* unpacked_length);
-
-int FS_ZlibInflate(FILE *source, FILE *dest);
-
-int FS_ZlibUnpack (char *source_path,		// The path to the compressed source file.
-					char *destination_path, // The destination file path.
-					qbool overwrite);		// Overwrite the destination file if it exists?
-
-int FS_ZlibUnpackToTemp (char *source_path,		// The compressed source file.
-						  char *unpack_path,		// A buffer that will contain the path to the unpacked file.
-						  int unpack_path_size,		// The size of the buffer.
-						  char *append_extension);	// The extension if any that should be appended to the filename.
 #endif // WITH_ZLIB
 
 #if defined(WITH_ZIP) && !defined(SERVERONLY)
-qbool FS_IsArchive (char *path);
+typedef struct fs_zip_s fs_zip_t;
 
-int FS_ZipBreakupArchivePath (char *archive_extension,			// The extension of the archive type we're looking fore "zip" for example.
-							   char *path,						// The path that should be broken up into parts.
-							   char *archive_path,				// The buffer that should contain the archive path after the breakup.
-							   int archive_path_size,			// The size of the archive path buffer.
-							   char *inzip_path,				// The buffer that should contain the inzip path after the breakup.
-							   int inzip_path_size);			// The size of the inzip path buffer.
+qbool FS_IsArchive(const char *path);
+// Borrow file until FS_ZipClose, or pass NULL to open name on disk.
+fs_zip_t *FS_ZipOpen(const char *name, vfsfile_t *file);
+void FS_ZipClose(fs_zip_t *zip);
+void *FS_ZipUnpackOneFileToMemory(fs_zip_t *zip, const char *name, size_t limit, size_t *unpacked_length);
 
-unzFile FS_ZipUnpackOpenFile (const char *zip_path);
-
-int FS_ZipUnpackCloseFile (unzFile zip_file);
-
-int FS_ZipUnpack (unzFile zip_file,
-				   char *destination_path,
-				   qbool case_sensitive,
-				   qbool keep_path,
-				   qbool overwrite,
-				   const char *password);
-
-int FS_ZipUnpackToTemp (unzFile zip_file,
-				   qbool case_sensitive,
-				   qbool keep_path,
-				   const char *password,
-				   char *unpack_path,					// The path where the file was unpacked.
-				   int unpack_path_size);				// The size of the buffer for "unpack_path", MAX_PATH is a goode idea.)
-
-int FS_ZipUnpackOneFile (unzFile zip_file,				// The zip file opened with FS_ZipUnpackOpenFile(..)
-						  const char *filename_inzip,	// The name of the file to unpack inside the zip.
-						  const char *destination_path, // The destination path where to extract the file to.
-						  qbool case_sensitive,			// Should we look for the filename case sensitivly?
-						  qbool keep_path,				// Should the path inside the zip be preserved when unpacking?
-						  qbool overwrite,				// Overwrite any existing file with the same name when unpacking?
-						  const char *password);		// The password to use when extracting the file.
-
-void* FS_ZipUnpackOneFileToMemory(
-	unzFile zip_file,
-	const char* filename_inzip,
-	qbool case_sensitive,
-	qbool keep_path,
-	const char* password,
-	size_t* unpacked_length
-);
-
-int FS_ZipUnpackCurrentFile (unzFile zip_file,
-							  const char *destination_path,
-							  qbool case_sensitive,
-							  qbool keep_path,
-							  qbool overwrite,
-							  const char *password);
-
-int FS_ZipGetFirst (unzFile zip_file, sys_dirent *ent);
-
-int FS_ZipGetNextFile (unzFile zip_file, sys_dirent *ent);
+// Return 1 for an entry, 0 at the end, or -1 on error.
+int FS_ZipGetFirst(fs_zip_t *zip, sys_dirent *ent);
+int FS_ZipGetNextFile(fs_zip_t *zip, sys_dirent *ent);
 
 #endif // WITH_ZIP
 

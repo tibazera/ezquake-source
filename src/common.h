@@ -32,6 +32,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <winsock2.h>
 #endif
 
+#include <stdint.h>
 #include "q_shared.h"
 #include "zone.h"
 #include "cvar.h"
@@ -204,6 +205,7 @@ void COM_ClearArgv (int arg);
 void COM_AddParm (char *parm);
 void COM_InitArgv (int argc, char **argv);
 int COM_Argc (void);
+size_t COM_HunkSize(size_t default_size);
 int COM_CheckParm(cmdline_param_id parm_id);
 int COM_CheckParmOffset(cmdline_param_id parm_id, int offset);
 int COM_FindParm(const char* parm);
@@ -232,9 +234,6 @@ void COM_ForceExtension (char *path, char *extension);
 // If path doesn't have an extension or has a different extension, append(!) specified extension.
 // a bit extended version of COM_ForceExtension(), we suply size of path, so append safe, sure if u provide right path size
 void COM_ForceExtensionEx (char *path, char *extension, size_t path_size);
-int COM_GetTempDir(char *buf, int bufsize);
-qbool COM_WriteToUniqueTempFile(char* path, int path_buffer_size, const char* ext, const byte* buffer, size_t bytes);
-qbool COM_WriteToUniqueTempFileVFS(char* path, int path_buffer_size, const char* ext, vfsfile_t* input);
 qbool COM_FileExists(char *path);
 void COM_StoreOriginalCmdline(int argc, char **argv);
 
@@ -246,9 +245,6 @@ char *va(const char *format, ...); // does a varargs printf into a temp buffer
 // Quake File System
 // for more File System control, include fs.h in your sources
 
-extern int fs_filepos;
-extern char *com_filesearchpath;
-extern char	fs_netpath[MAX_OSPATH];
 struct cache_user_s;
 
 extern char	com_gamedir[MAX_OSPATH];
@@ -261,8 +257,6 @@ extern char com_homedir[MAX_PATH];
 void FS_InitFilesystem (void);
 void FS_Shutdown(void);
 qbool FS_SetGamedir (char *dir, qbool force);
-int FS_FOpenFile (const char *filename, FILE **file);
-int FS_FOpenPathFile (const char *filename, FILE **file);
 byte *FS_LoadGameHeapFile(const char *path, int *len);
 byte *FS_LoadGameConfig(const char *path, const char **search_path);
 // A game file the user installed: refused is set when only a map package has it.
@@ -274,11 +268,12 @@ byte *FS_LoadOSPathTempFile(char *path, int *len);
 qbool FS_WriteFile(const char *filename, const void *data, int len); // Write a loose file through FS_GAME_OS.
 qbool FS_WriteFile_2(const char *filename, const void *data, int len); //The filename used as is
 void FS_CreatePath (char *path);
-int FS_FCreateFile (char *filename, FILE **file, char *path, char *mode);
 char *FS_LegacyDir (char *media_dir);
 
-long FS_FileLength (FILE *f);
-int FS_FileOpenRead (char *path, FILE **hndl);
+int FS_FileSeek(FILE *f, int64_t offset, int whence);
+int64_t FS_FileTell(FILE *f);
+int64_t FS_FileLength(FILE *f);
+int64_t FS_FileOpenRead(const char *path, FILE **hndl);
 
 //============================================================
 // Alternative variant manipulation with info strings
@@ -496,9 +491,9 @@ extern double	curtime; // not bounded or scaled, shared by local client and serv
 // host
 extern qbool host_initialized;
 extern qbool host_everything_loaded;
-extern int host_memsize;
+extern size_t host_memsize;
 
-void Host_Init (int argc, char **argv, int default_memsize);
+void Host_Init (int argc, char **argv, size_t default_memsize);
 void Host_ClearMemory (void);
 void Host_Shutdown (void);
 void Host_Frame (double time);

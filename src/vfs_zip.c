@@ -20,6 +20,7 @@
 
 #ifdef WITH_ZIP
 
+#include <inttypes.h>
 #include <limits.h>
 
 #ifdef SERVERONLY
@@ -31,6 +32,7 @@
 #include "common.h"
 #include "fs.h"
 #include "vfs.h"
+#include "unzip.h"
 
 //===========================
 // Unzip library interfacing
@@ -39,7 +41,7 @@
 
 // The opaque pointer is the archive's vfsfile_t, which minizip then passes
 // back as the stream to every other callback.
-static void *FSZIP_ZOpenFile(void *fin, const char *filename, int mode) {
+static void *FSZIP_ZOpenFile(void *fin, const void *filename, int mode) {
 	if ((mode & ZLIB_FILEFUNC_MODE_READWRITEFILTER) != ZLIB_FILEFUNC_MODE_READ) {
 		return NULL;
 	}
@@ -60,19 +62,18 @@ static unsigned long FSZIP_ZReadFile(void *fin, void *stream, void *buf, unsigne
 }
 
 static unsigned long FSZIP_ZWriteFile(void *fin, void *stream, const void *buf, unsigned long size) {
-	vfsfile_t *vfs_fin = (vfsfile_t *)stream;
-	return VFS_WRITE(vfs_fin, buf, size);
+	return 0; // read-only
 }
 
-static long FSZIP_ZTellFile(void *fin, void *stream) {
+static ZPOS64_T FSZIP_ZTellFile(void *fin, void *stream) {
 	vfsfile_t *vfs_fin = (vfsfile_t *)stream;
-	return VFS_TELL(vfs_fin);
+	int64_t pos = VFS_TELL(vfs_fin);
+	return pos < 0 ? (ZPOS64_T)-1 : (ZPOS64_T)pos;
 }
 
-static long FSZIP_ZSeekFile(void *fin, void *stream, unsigned long offset, int origin) {
+static long FSZIP_ZSeekFile(void *fin, void *stream, ZPOS64_T offset, int origin) {
 	vfsfile_t *vfs_fin = (vfsfile_t *)stream;
 	int fseek_origin;
-	int r;
 
 	switch (origin)
 	{
@@ -83,35 +84,153 @@ static long FSZIP_ZSeekFile(void *fin, void *stream, unsigned long offset, int o
 		return -1;
 	}
 
-	r = VFS_SEEK(vfs_fin, offset, fseek_origin);
-
-	return r;
+	return offset > INT64_MAX ? -1 : VFS_SEEK(vfs_fin, (int64_t)offset, fseek_origin);
 }
 
-// The zipfile_t owns the archive's vfsfile_t and closes it after unzClose,
-// and a failed open must leave it to the caller.
+// Minizip borrows the stream. Its owner closes it after unzClose.
 static int FSZIP_ZCloseFile(void *fin, void *stream) {
 	return 0;
 }
 
-static int FSZIP_ZErrorFileFile(void *fin, void *stream) {
-	// vfsfile_t *vfs_fin = (vfsfile_t *)stream;
-	// VFS-TODO: Need to get the error code somehow
+static int FSZIP_ZErrorFile(void *fin, void *stream) {
 	return 0;
 }
 
-static void FSZIP_CreteFileFuncs(zlib_filefunc_def *funcs) {
-	if (funcs == NULL)
-		return;
+static unzFile FSZIP_OpenArchive(const char *name, vfsfile_t *file)
+{
+	zlib_filefunc64_def funcs;
 
-	funcs->zopen_file  = FSZIP_ZOpenFile;
-	funcs->zread_file  = FSZIP_ZReadFile;
-	funcs->zwrite_file = FSZIP_ZWriteFile;
-	funcs->ztell_file  = FSZIP_ZTellFile;
-	funcs->zseek_file  = FSZIP_ZSeekFile;
-	funcs->zclose_file = FSZIP_ZCloseFile;
-	funcs->zerror_file = FSZIP_ZErrorFileFile;
+	if (!file) {
+		return unzOpen64(name);
+	}
+
+	funcs.zopen64_file = FSZIP_ZOpenFile;
+	funcs.zread_file   = FSZIP_ZReadFile;
+	funcs.zwrite_file  = FSZIP_ZWriteFile;
+	funcs.ztell64_file = FSZIP_ZTellFile;
+	funcs.zseek64_file = FSZIP_ZSeekFile;
+	funcs.zclose_file  = FSZIP_ZCloseFile;
+	funcs.zerror_file  = FSZIP_ZErrorFile;
+	funcs.opaque = file;
+	return unzOpen2_64(name, &funcs);
 }
+
+#ifndef SERVERONLY
+// Standalone demo archives do not need the mounted package index.
+struct fs_zip_s {
+	unzFile handle;
+};
+
+qbool FS_IsArchive(const char *path)
+{
+	return !strcasecmp(COM_FileExtension(path), "zip");
+}
+
+fs_zip_t *FS_ZipOpen(const char *name, vfsfile_t *file)
+{
+	fs_zip_t *zip;
+	unzFile handle = FSZIP_OpenArchive(name, file);
+
+	if (!handle) {
+		return NULL;
+	}
+
+	zip = Q_malloc(sizeof(*zip));
+	zip->handle = handle;
+	return zip;
+}
+
+void FS_ZipClose(fs_zip_t *zip)
+{
+	if (zip) {
+		unzClose(zip->handle);
+		Q_free(zip);
+	}
+}
+
+void *FS_ZipUnpackOneFileToMemory(fs_zip_t *zip, const char *name, size_t limit, size_t *unpacked_length)
+{
+	unz_file_info64 info;
+	size_t size, position = 0;
+	byte *data;
+
+	if (!zip || !name || unzLocateFile(zip->handle, name, 0) != UNZ_OK) {
+		return NULL;
+	}
+	if (unzGetCurrentFileInfo64(zip->handle, &info, NULL, 0, NULL, 0, NULL, 0) != UNZ_OK ||
+	    info.uncompressed_size > PTRDIFF_MAX || info.uncompressed_size > limit) {
+		return NULL;
+	}
+
+	size = (size_t)info.uncompressed_size;
+	data = Q_tryrealloc(NULL, size ? size : 1);
+	if (!data) {
+		return NULL;
+	}
+	if (unzOpenCurrentFile(zip->handle) != UNZ_OK) {
+		Q_free(data);
+		return NULL;
+	}
+
+	while (position < size) {
+		int wanted = (int)min(size - position, (size_t)INT_MAX);
+		int count = unzReadCurrentFile(zip->handle, data + position, wanted);
+
+		if (count <= 0 || count > wanted) {
+			break;
+		}
+		position += count;
+	}
+
+	// Minizip reports CRC errors when closing the entry.
+	if (unzCloseCurrentFile(zip->handle) != UNZ_OK || position != size) {
+		Q_free(data);
+		return NULL;
+	}
+
+	*unpacked_length = size;
+	return data;
+}
+
+static int FS_ZipReadEntry(unzFile zip, sys_dirent *ent, int status)
+{
+	while (status == UNZ_OK) {
+		unz_file_info64 info;
+
+		if (unzGetCurrentFileInfo64(zip, &info, ent->fname, sizeof(ent->fname), NULL, 0, NULL, 0) != UNZ_OK) {
+			return -1;
+		}
+		// minizip may fill the entire buffer without a terminator.
+		if (info.size_filename >= sizeof(ent->fname) || info.uncompressed_size > INT64_MAX) {
+			status = unzGoToNextFile(zip);
+			continue;
+		}
+
+		ent->fname[info.size_filename] = '\0';
+		ent->size = (int64_t)info.uncompressed_size;
+		ent->directory = ent->hidden = false;
+		memset(&ent->time, 0, sizeof(ent->time));
+		ent->time.wYear = info.tmu_date.tm_year;
+		ent->time.wMonth = info.tmu_date.tm_mon + 1;
+		ent->time.wDay = info.tmu_date.tm_mday;
+		ent->time.wHour = info.tmu_date.tm_hour;
+		ent->time.wMinute = info.tmu_date.tm_min;
+		return 1;
+	}
+	return status == UNZ_END_OF_LIST_OF_FILE ? 0 : -1;
+}
+
+int FS_ZipGetFirst(fs_zip_t *zip, sys_dirent *ent)
+{
+	return FS_ZipReadEntry(zip->handle, ent, unzGoToFirstFile(zip->handle));
+}
+
+int FS_ZipGetNextFile(fs_zip_t *zip, sys_dirent *ent)
+{
+	return FS_ZipReadEntry(zip->handle, ent, unzGoToNextFile(zip->handle));
+}
+
+#endif // !SERVERONLY
 
 //==========================================
 // ZIP file  (*.zip, *.pk3) - VFS Functions
@@ -123,12 +242,6 @@ typedef struct zipfile_s
 	int		numfiles;
 	int		maxfiles;
 	packfile_t	*files;
-
-#ifdef HASH_FILESYSTEM
-	hashtable_t hash;
-#endif
-
-	zlib_filefunc_def zlib_funcs;
 
 	vfsfile_t *raw;
 	vfsfile_t *currentfile;	//our unzip.c can only handle one active file at any one time
@@ -144,18 +257,17 @@ typedef struct {
 
 	//in case we're forced away.
 	zipfile_t *parent;
-	int pos;
-	int length;	//try and optimise some things
-	int index;
-	int startpos;
+	int64_t pos;
+	int64_t length;
+	int64_t startpos;
 } vfszip_t;
 
-// VFS-FIXME Need to figure what this function is trying to do
 // Returns false if the entry can't be opened or ends before the position it is
 // resumed at, e.g. when it is corrupt.
 static qbool VFSZIP_MakeActive(vfszip_t *vfsz)
 {
-	int left, chunk;
+	int64_t left;
+	int chunk;
 	char buffer[8192];	//must be power of two
 
 	if ((vfszip_t*)vfsz->parent->currentfile == vfsz)
@@ -165,8 +277,7 @@ static qbool VFSZIP_MakeActive(vfszip_t *vfsz)
 		vfsz->parent->currentfile = NULL;
 	}
 
-	//unzLocateFileMy(vfsz->parent->handle, vfsz->index, vfsz->startpos);
-	if (unzSetOffset(vfsz->parent->handle, vfsz->startpos) != UNZ_OK || unzOpenCurrentFile(vfsz->parent->handle) != UNZ_OK) {
+	if (unzSetOffset64(vfsz->parent->handle, (ZPOS64_T)vfsz->startpos) != UNZ_OK || unzOpenCurrentFile(vfsz->parent->handle) != UNZ_OK) {
 		return false;
 	}
 
@@ -176,7 +287,7 @@ static qbool VFSZIP_MakeActive(vfszip_t *vfsz)
 
 		//now we need to seek up to where we had previously gotten to.
 		for (left = vfsz->pos; left > 0; left -= chunk) {
-			chunk = min(left, (int)sizeof(buffer));
+			chunk = (int)min(left, (int64_t)sizeof(buffer));
 			if (unzReadCurrentFile(vfsz->parent->handle, buffer, chunk) != chunk) {
 				unzCloseCurrentFile(vfsz->parent->handle);
 				return false;
@@ -212,86 +323,56 @@ static int VFSZIP_ReadBytes (struct vfsfile_s *file, void *buffer, int bytestore
 	return read;
 }
 
-static int VFSZIP_WriteBytes (struct vfsfile_s *file, const void *buffer, int bytestoread)
-{
-	Sys_Error("VFSZIP_WriteBytes: Not supported\n");
-	return 0;
-}
-
-// VFS-FIXME: What is going on here... why not just unzSetOffset
-// Like fseek, takes a negative offset for SEEK_CUR and SEEK_END as the
-// unsigned long it converts to.
-static int VFSZIP_Seek (struct vfsfile_s *file, unsigned long pos, int whence)
+static int VFSZIP_Seek (struct vfsfile_s *file, int64_t offset, int whence)
 {
 	vfszip_t *vfsz = (vfszip_t*)file;
-	long offset, base;
-	int oldpos;
+	int64_t current = vfsz->defer ? VFS_TELL(vfsz->defer) : vfsz->pos;
+	int64_t pos = VFS_SeekPosition(current, vfsz->length, offset, whence);
 
-	if (vfsz->defer)
-		return VFS_SEEK(vfsz->defer, pos, whence);
-
-	//This is *really* inefficient
-	if (vfsz->parent->currentfile == file)
-	{
-		char buffer[8192];
-		unsigned int chunk;
-		unsigned int i;
-		unsigned int length;
-
-		oldpos = vfsz->pos;
-		vfsz->defer = FS_OpenTemp();
-		if (vfsz->defer)
-		{
-			unzCloseCurrentFile(vfsz->parent->handle);
-			vfsz->parent->currentfile = NULL;	//make it not us
-
-			length = vfsz->length;
-			i = 0;
-			vfsz->pos = 0;
-			VFSZIP_MakeActive(vfsz);
-			while (1)
-			{
-				chunk = length - i;
-				if (chunk > sizeof(buffer))
-					chunk = sizeof(buffer);
-				if (chunk == 0)
-					break;
-				// a corrupt entry ends the copy, so reading past it hits EOF
-				if (unzReadCurrentFile(vfsz->parent->handle, buffer, chunk) != (int)chunk)
-					break;
-				VFS_WRITE(vfsz->defer, buffer, chunk);
-
-				i += chunk;
-			}
-		}
-
-		unzCloseCurrentFile(vfsz->parent->handle);
-		vfsz->parent->currentfile = NULL;	//make it not us
-
-		if (vfsz->defer) {
-			// the copy leaves the temporary file at its end
-			if (whence == SEEK_CUR && VFS_SEEK(vfsz->defer, oldpos, SEEK_SET))
-				return -1;
-			return VFS_SEEK(vfsz->defer, pos, whence);
-		}
-	}
-
-	switch (whence) {
-		case SEEK_SET: base = 0; break;
-		case SEEK_CUR: base = vfsz->pos; break;
-		case SEEK_END: base = vfsz->length; break;
-		default: return -1;
-	}
-
-	offset = (long)pos;
-	if (offset < -base || offset > vfsz->length - base)
+	if (pos < 0) {
 		return -1;
-	vfsz->pos = (int)(base + offset);
+	}
+	if (vfsz->defer) {
+		return VFS_SEEK(vfsz->defer, pos, SEEK_SET);
+	}
 
+	// Cache an active entry to avoid decompressing it again on every seek.
+	if (vfsz->parent->currentfile == file) {
+		vfsfile_t *temp = FS_OpenTemp();
+		unzCloseCurrentFile(vfsz->parent->handle);
+		vfsz->parent->currentfile = NULL;
+		if (temp) {
+			char buffer[8192];
+			int64_t left = vfsz->length;
+
+			vfsz->pos = 0;
+			if (VFSZIP_MakeActive(vfsz)) {
+				while (left > 0) {
+					int chunk = (int)min(left, (int64_t)sizeof(buffer));
+					if (unzReadCurrentFile(vfsz->parent->handle, buffer, chunk) != chunk ||
+						VFS_WRITE(temp, buffer, chunk) != chunk) {
+						break;
+					}
+					left -= chunk;
+				}
+				unzCloseCurrentFile(vfsz->parent->handle);
+				vfsz->parent->currentfile = NULL;
+			}
+			if (left || VFS_SEEK(temp, pos, SEEK_SET)) {
+				VFS_CLOSE(temp);
+				vfsz->pos = current;
+				return -1;
+			}
+			vfsz->defer = temp;
+			return 0;
+		}
+	}
+
+	vfsz->pos = pos;
 	return 0;
 }
 
-static unsigned long VFSZIP_Tell (struct vfsfile_s *file)
+static int64_t VFSZIP_Tell (struct vfsfile_s *file)
 {
 	vfszip_t *vfsz = (vfszip_t*)file;
 
@@ -301,30 +382,31 @@ static unsigned long VFSZIP_Tell (struct vfsfile_s *file)
 	return vfsz->pos;
 }
 
-static unsigned long VFSZIP_GetLen (struct vfsfile_s *file)
+static int64_t VFSZIP_GetLen (struct vfsfile_s *file)
 {
 	vfszip_t *vfsz = (vfszip_t*)file;
 	return vfsz->length;
 }
 
 static void FSZIP_ClosePath(void *handle);
-static void VFSZIP_Close (struct vfsfile_s *file)
+static qbool VFSZIP_Close (struct vfsfile_s *file)
 {
 	vfszip_t *vfsz = (vfszip_t*)file;
+	qbool ok = true;
 
 	if (vfsz->parent->currentfile == file)
 		vfsz->parent->currentfile = NULL;	//make it not us
 
 	if (vfsz->defer)
-		VFS_CLOSE(vfsz->defer);
+		ok = VFS_CLOSE(vfsz->defer);
 
 	FSZIP_ClosePath(vfsz->parent);
 	Q_free(vfsz);
+	return ok;
 }
 
 static vfsfile_t *FSZIP_OpenVFS(void *handle, flocation_t *loc, char *mode)
 {
-	//int rawofs;
 	zipfile_t *zip = handle;
 	vfszip_t *vfsz;
 
@@ -334,12 +416,10 @@ static vfsfile_t *FSZIP_OpenVFS(void *handle, flocation_t *loc, char *mode)
 	vfsz = Q_calloc(1, sizeof(vfszip_t));
 
 	vfsz->parent = zip;
-	vfsz->index = loc->index;
 	vfsz->startpos = zip->files[loc->index].filepos;
-	vfsz->length = loc->len;
+	vfsz->length = zip->files[loc->index].filelen;
 
-	vfsz->funcs.ReadBytes  = strcmp(mode, "rb") ? NULL : VFSZIP_ReadBytes;
-	vfsz->funcs.WriteBytes = strcmp(mode, "wb") ? NULL : VFSZIP_WriteBytes;
+	vfsz->funcs.ReadBytes  = VFSZIP_ReadBytes;
 	vfsz->funcs.Seek       = VFSZIP_Seek;
 	vfsz->funcs.seekingisabadplan = true;
 	vfsz->funcs.Tell       = VFSZIP_Tell;
@@ -424,43 +504,13 @@ static qbool FSZIP_FLocate(void *handle, flocation_t *loc, const char *filename,
 			loc->offset = pf->filepos;
 			loc->len = pf->filelen;
 			loc->search = NULL;
-
-			// VFS-FIXME: What is the purpose of the stuff below....
-//			unzLocateFileMy (zip->handle, loc->index, zip->files[loc->index].filepos);
-//			loc->offset = unzGetCurrentFileUncompressedPos(zip->handle);
-//			if (loc->offset<0)
-//			{	//file not found, or is compressed.
-//				*loc->rawname = '\0';
-//				loc->offset=0;
-//			}
 		}
 		return true;
 	}
 	return false;
 }
 
-
-static void FSZIP_ReadFile(void *handle, flocation_t *loc, char *buffer)
-{
-	zipfile_t *zip = handle;
-	int err;
-
-	unzSetOffset(zip->handle, zip->files[loc->index].filepos);
-
-	unzOpenCurrentFile (zip->handle);
-	err = unzReadCurrentFile (zip->handle, buffer, zip->files[loc->index].filelen);
-	unzCloseCurrentFile (zip->handle);
-
-	if (err!=zip->files[loc->index].filelen)
-	{
-		Com_Printf ("Can't extract file \"%s:%s\" (corrupt)\n", zip->filename, zip->files[loc->index].name);
-		return;
-	}
-	return;
-}
-
-
-static int FSZIP_EnumerateFiles (void *handle, char *match, int (*func)(char *, int, void *), void *parm)
+static int FSZIP_EnumerateFiles (void *handle, char *match, sys_enum_cb_t func, void *parm)
 {
 	zipfile_t *zip = handle;
 	int		num;
@@ -482,8 +532,7 @@ static int FSZIP_EnumerateFiles (void *handle, char *match, int (*func)(char *, 
 	return true;
 }
 
-// A map package has no use for zip64, so archives opened through a VFS handle
-// are held to the classic zip limit, which also bounds their file table.
+// Keep the classic ZIP entry count limit for embedded map packages.
 #define FSZIP_MAX_VFS_ENTRIES 65535
 
 // A central directory entry takes at least this many bytes of the archive.
@@ -491,7 +540,7 @@ static int FSZIP_EnumerateFiles (void *handle, char *match, int (*func)(char *, 
 
 // The table allocation stays put so a rebuild cannot invalidate its storage.
 // Existing streams retain their central-directory offsets and resume normally.
-qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, unsigned long size))
+qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, int64_t size))
 {
 	zipfile_t *zip = handle;
 	packfile_t *pf;
@@ -511,15 +560,21 @@ qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, unsign
 			goto fail;
 
 		// minizip leaves a name that doesn't fit unterminated
-		if (file_info.size_filename < sizeof(pf->name) && file_info.uncompressed_size <= INT_MAX) {
+		if (file_info.size_filename < sizeof(pf->name) && file_info.uncompressed_size <= INT64_MAX) {
 			// Restricted map packages are filtered and mounted in lowercase.
 			if (accept) {
 				Q_strlwr(pf->name);
 			}
-			if (!accept || accept(pf->name, (unsigned long)file_info.uncompressed_size)) {
-				pf->filelen = (int)file_info.uncompressed_size;
-				// relative to the archive, so data in front of it doesn't matter
-				pf->filepos = unzGetOffset(zip->handle);
+			if (!accept || accept(pf->name, (int64_t)file_info.uncompressed_size)) {
+				ZPOS64_T offset;
+
+				pf->filelen = (int64_t)file_info.uncompressed_size;
+				// The offset is relative to the archive, excluding any prefix.
+				offset = unzGetOffset64(zip->handle);
+				if (offset > INT64_MAX) {
+					goto fail;
+				}
+				pf->filepos = (int64_t)offset;
 				zip->numfiles++;
 			}
 		}
@@ -541,19 +596,18 @@ fail:
 
 // Returns a handle that owns raw, or NULL, leaving raw to the caller. With
 // through_vfs minizip reads the archive through raw, else it opens desc by path.
-static void *FSZIP_Open(vfsfile_t *raw, const char *desc, qbool through_vfs, qbool (*accept)(const char *name, unsigned long size))
+static void *FSZIP_Open(vfsfile_t *raw, const char *desc, qbool through_vfs, qbool (*accept)(const char *name, int64_t size))
 {
 	int numentries;
+	int64_t length = VFS_GETLEN(raw);
 
 	zipfile_t *zip;
 	unz_global_info64 info;
 
 	zip   = (zipfile_t *) Q_calloc(1, sizeof(*zip));
 	strlcpy (zip->filename, desc, sizeof (zip->filename));
-	FSZIP_CreteFileFuncs(&(zip->zlib_funcs));
-	zip->zlib_funcs.opaque = raw;
 	zip->raw = raw;
-	zip->handle = unzOpen2(desc, through_vfs ? &zip->zlib_funcs : NULL);
+	zip->handle = FSZIP_OpenArchive(desc, through_vfs ? raw : NULL);
 	if (!zip->handle) goto fail;
 
 	if (unzGetGlobalInfo64(zip->handle, &info) != UNZ_OK)
@@ -562,8 +616,10 @@ static void *FSZIP_Open(vfsfile_t *raw, const char *desc, qbool through_vfs, qbo
 		goto fail;
 	// the second bound keeps the file table's size in an int, so it can't
 	// wrap a 32-bit size_t either
-	if (info.number_entry > VFS_GETLEN(raw) / FSZIP_MIN_CENTRAL_ENTRY_SIZE || info.number_entry > INT_MAX / sizeof(packfile_t)) {
-		Com_Printf("%s: corrupt zip archive with %llu entries\n", desc, (unsigned long long)info.number_entry);
+	if (length < 0 ||
+		info.number_entry > (uint64_t)length / FSZIP_MIN_CENTRAL_ENTRY_SIZE ||
+		info.number_entry > INT_MAX / sizeof(packfile_t)) {
+		Com_Printf("%s: corrupt zip archive with %" PRIu64 " entries\n", desc, (uint64_t)info.number_entry);
 		goto fail;
 	}
 	numentries = (int)info.number_entry;
@@ -595,7 +651,7 @@ static void *FSZIP_LoadZipFile(vfsfile_t *packhandle, const char *desc)
 // Opens the zip read through file, which may have other data in front of it.
 // accept, if set, gets each entry's lowercased name and size, false drops it.
 // Returns a zipfilefuncs handle that owns file, or NULL, leaving file to the caller.
-void *FSZIP_LoadFromVFS(vfsfile_t *file, const char *desc, qbool (*accept)(const char *name, unsigned long size))
+void *FSZIP_LoadFromVFS(vfsfile_t *file, const char *desc, qbool (*accept)(const char *name, int64_t size))
 {
 	return FSZIP_Open(file, desc, true, accept);
 }
@@ -605,7 +661,6 @@ searchpathfuncs_t zipfilefuncs = {
 	FSZIP_ClosePath,
 	FSZIP_BuildHash,
 	FSZIP_FLocate,
-	FSZIP_ReadFile,
 	FSZIP_EnumerateFiles,
 	FSZIP_LoadZipFile,
 	FSZIP_OpenVFS

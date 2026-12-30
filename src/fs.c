@@ -30,7 +30,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "qwsvdef.h"
 #else
 #include "quakedef.h"
-#include "utils.h"
 #include "r_texture.h"
 #include "rulesets.h"
 #include "sha1.h"
@@ -40,7 +39,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "hash.h"
 #include "fs.h"
 #include "vfs.h"
+#include <inttypes.h>
+#include <limits.h>
 #include <sys/stat.h>
+#include <time.h>
 #ifdef _WIN32
 #include <errno.h>
 #else
@@ -53,14 +55,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 #endif
 
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
-#define FS_BASEDIR_ARGUMENT cmdline_param_filesystem_basedir
-#define FS_GAME_ARGUMENT cmdline_param_filesystem_game
-#else
-#define FS_BASEDIR_ARGUMENT "-basedir"
-#define FS_GAME_ARGUMENT "-game"
-#endif
-
 static void FS_RebuildFSHash(void);
 static qbool FS_HasSafePathComponents(const char *path);
 static void FS_RefreshFSCache_f(void);
@@ -68,16 +62,12 @@ static void OnChange_fs_cache(cvar_t *var, char *value, qbool *cancel);
 #ifdef SERVERONLY
 static const char *FS_GetCleanPath(const char *pattern, char *outbuf, int outlen);
 #endif
-char *com_filesearchpath;
 
 /*
 =============================================================================
                         QUAKE FILESYSTEM
 =============================================================================
 */
-
-int		fs_filepos;
-char	fs_netpath[MAX_OSPATH];
 
 // WARNING: if u add some FS related global variable then made appropriate change to FS_ShutDown() too, if required.
 
@@ -96,6 +86,7 @@ int		userdir_type = -1;
 
 searchpath_t	*fs_searchpaths = NULL;
 searchpath_t	*fs_base_searchpaths = NULL;	// without gamedirs
+static unsigned int fs_mounts;	// search paths added so far
 
 #if defined(WITH_ZIP) && !defined(SERVERONLY)
 // Kept outside the game search paths so installed files always take precedence.
@@ -104,19 +95,11 @@ extern const unsigned char emoticons_pk3[];
 extern const unsigned int emoticons_pk3_len;
 #endif
 
-static int FS_AddPak(char *pathto, char *pakname, searchpath_t *search, searchpathfuncs_t *funcs);
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
-static qbool FS_RemovePak (const char *pakfile);
-#endif
-
 //============================================================================
 
 #ifndef CLIENTONLY
 #include "server.h"
 #endif // CLIENTONLY
-
-// To include pak3 support add this define
-//#define WITH_PK3
 
 // Only filesystemhash stores extended buckets. The hash table owns the
 // allocation and frees it through the address of the first member.
@@ -137,65 +120,74 @@ static cvar_t fs_savegame_home = { "fs_savegame_home", "1" };
 #endif
 
 static void FS_CreatePathRelative(const char *pname, int relativeto);
-static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache, qbool regular_only, const fs_bucket_t *known_entry);
+static qbool FS_LocateFile(const char *filename, flocation_t *loc, qbool use_cache,
+	qbool regular_only, const fs_bucket_t *known_entry);
 static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativeto_t relativeto,
-                                   qbool use_cache, const char **search_path);
-void FS_EnumerateFiles (char *match, int (*func)(char *, int, void *), void *parm);
-int FS_FileOpenRead (char *path, FILE **hndl);
+                                   qbool use_cache, const char **search_path, fs_location_t *location);
+static const char *FS_SearchPathName(const searchpath_t *path);
+void FS_EnumerateFiles (char *match, sys_enum_cb_t func, void *parm);
 void FS_ReloadPackFiles_f(void);
 void FS_ListFiles_f(void);
-void FS_FlushFSHash(void);
 
 static void FS_AddDataFiles(char *pathto, searchpath_t *search, char *extension, searchpathfuncs_t *funcs);
 static void FS_AddGameSearchPath(const char *dir, FS_Load_File_Types loadstuff);
-static searchpath_t *FS_AddPathHandle(char *probablepath, searchpathfuncs_t *funcs, void *handle, qbool copyprotect, qbool istemporary, FS_Load_File_Types loadstuff);
+static void FS_AddPathHandle(char *probablepath, searchpathfuncs_t *funcs, void *handle, qbool copyprotect, FS_Load_File_Types loadstuff);
 
 void FS_Dir_f (void);
 void FS_Locate_f (void);
 
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
-// Debug command for comparing files.
-static void FS_DiffFile_f(void);
-#endif
-
-
 //============================================================================
 
-
-
-/*
-================
-FS_FileLength
-================
-*/
-long FS_FileLength (FILE *f)
+int FS_FileSeek(FILE *f, int64_t offset, int whence)
 {
-	long pos, end;
-
-	pos = ftell (f);
-	fseek (f, 0, SEEK_END);
-	end = ftell (f);
-	fseek (f, pos, SEEK_SET);
-
-	return end;
+#ifdef _WIN32
+	return _fseeki64(f, offset, whence) == 0 ? 0 : -1;
+#else
+	return fseeko(f, offset, whence) == 0 ? 0 : -1;
+#endif
 }
 
-/*
-================
-FS_FileOpenRead
-================
-*/
-int FS_FileOpenRead (char *path, FILE **hndl)
+int64_t FS_FileTell(FILE *f)
 {
-	FILE *f;
+#ifdef _WIN32
+	return _ftelli64(f);
+#else
+	return ftello(f);
+#endif
+}
 
-	if (!(f = fopen(path, "rb"))) {
-		*hndl = NULL;
+int64_t FS_FileLength(FILE *f)
+{
+	int64_t pos = FS_FileTell(f);
+	int64_t end = -1;
+
+	if (pos < 0) {
 		return -1;
 	}
-	*hndl = f;
+	if (FS_FileSeek(f, 0, SEEK_END) == 0) {
+		end = FS_FileTell(f);
+	}
+	return FS_FileSeek(f, pos, SEEK_SET) == 0 ? end : -1;
+}
 
-	return (int)FS_FileLength(f);
+int64_t FS_FileOpenRead(const char *path, FILE **hndl)
+{
+	FILE *f = fopen(path, "rb");
+	int64_t length;
+
+	*hndl = NULL;
+	if (!f) {
+		return -1;
+	}
+
+	length = FS_FileLength(f);
+	if (length < 0) {
+		fclose(f);
+		return -1;
+	}
+
+	*hndl = f;
+	return length;
 }
 
 /*
@@ -217,48 +209,22 @@ void FS_Path_f (void)
 	}
 }
 
-
-// VFS-FIXME: D-Kure This removes a sanity check
-int FS_FCreateFile (char *filename, FILE **file, char *path, char *mode)
-{
-	char fullpath[MAX_OSPATH];
-
-	if (path == NULL)
-		path = com_gamedir;
-
-	if (mode == NULL)
-		mode = "wb";
-
-	// try to create
-	snprintf(fullpath, sizeof(fullpath), "%s/%s/%s", com_basedir, path, filename);
-	FS_CreatePath(fullpath);
-	*file = fopen(fullpath, mode);
-
-	if (*file == NULL) {
-		// no Sys_Error, quake can be run from read-only media like cd-rom
-		return 0;
-	}
-
-	Sys_Printf ("FCreateFile: %s\n", filename);
-
-	return 1;
-}
-
 static qbool FS_WriteFileRelative(const char *filename, const void *data, int len, int relativeto)
 {
 	vfsfile_t *f;
+	qbool ok;
 
+	if (len < 0) {
+		return false;
+	}
 	FS_CreatePathRelative(filename, relativeto);
 	f = FS_OpenVFS(filename, "wb", relativeto);
-	if (f)
-	{
-		VFS_WRITE(f, data, len);
-		VFS_CLOSE(f);
-	} else {
+	if (!f) {
 		return false;
 	}
 
-	return true;
+	ok = VFS_WriteExact(f, data, len);
+	return VFS_CLOSE(f) && ok;
 }
 
 
@@ -281,22 +247,6 @@ qbool FS_WriteFile_2(const char *filename, const void *data, int len)
 	Sys_Printf ("FS_WriteFile_2: %s\n", filename);
 	return FS_WriteFileRelative(filename, data, len, FS_NONE_OS);
 }
-
-#if 0
-FILE *FS_WriteFileOpen (char *filename)	//like fopen, but based around quake's paths.
-{
-	FILE	*f;
-	char	name[MAX_OSPATH];
-
-	snprintf (name, sizeof (name), "%s/%s", com_gamedir, filename);
-
-	FS_CreatePath(name);
-
-	f = fopen (name, "wb");
-
-	return f;
-}
-#endif
 
 /*
 ============
@@ -324,26 +274,6 @@ void FS_CreatePath(char *path)
 			*s = save;
 		}
 	}
-}
-
-int FS_FOpenPathFile (const char *filename, FILE **file) {
-
-	*file = NULL;
-	fs_filepos = 0;
-	fs_netpath[0] = 0;
-
-	if ((*file = fopen (filename, "rb"))) {
-
-		if (developer.value)
-			Sys_Printf ("FindFile: %s\n", fs_netpath);
-
-		return (int)FS_FileLength(*file);
-	}
-
-	if (developer.value)
-		Sys_Printf ("FindFile: can't find %s\n", filename);
-
-	return -1;
 }
 
 static void FS_NormalizeSlashes(char *path)
@@ -381,57 +311,75 @@ static byte *FS_LoadFile(vfsfile_t *f, const char *path, fs_load_memory_t memory
 	vfserrno_t err;
 	byte *buf;
 	char base[32];
-	int len;
+	int len, count;
+	size_t size, mark = 0;
 
-	if (!f)
+	if (!f) {
 		return NULL;
-	len = VFS_GETLEN(f);
-	if(len == -1) {
+	}
+
+	len = VFS_SingleReadSize(f);
+	if (len < 0 || (size_t)len >= PTRDIFF_MAX) {
 		VFS_CLOSE(f);
 		return NULL;
 	}
-	if (file_length)
-		*file_length = len;
 
-	// Extract the filename base name for hunk tag.
-	COM_FileBase (path, base);
-
-	if (memory == FS_LOAD_HUNK)
-	{
-		buf = (byte *) Hunk_AllocName (len + 1, base);
-	}
-	else if (memory == FS_LOAD_TEMP)
-	{
-		buf = (byte *) Hunk_TempAlloc (len + 1);
-	}
-	else if (memory == FS_LOAD_HEAP)
-	{
-		buf = Q_malloc_named(len + 1, path);
-	}
-	else
-	{
-		Sys_Error ("FS_LoadFile: bad usehunk\n");
+	size = (size_t)len + 1;
+	if (memory != FS_LOAD_HEAP && !Hunk_CanAlloc(size, memory == FS_LOAD_TEMP)) {
+		VFS_CLOSE(f);
 		return NULL;
+	}
+
+	switch (memory) {
+		case FS_LOAD_HUNK:
+			COM_FileBase(path, base);
+			mark = Hunk_LowMark();
+			buf = Hunk_AllocName(size, base);
+			break;
+		case FS_LOAD_TEMP:
+			buf = Hunk_TempAlloc(size);
+			break;
+		case FS_LOAD_HEAP:
+			buf = Q_malloc_named(size, path);
+			break;
+		default:
+			VFS_CLOSE(f);
+			Sys_Error("FS_LoadFile: bad usehunk\n");
+			return NULL;
 	}
 
 	if (!buf) {
-		Sys_Error ("FS_LoadFile: not enough space for %s\n", path);
+		VFS_CLOSE(f);
+		Sys_Error("FS_LoadFile: not enough space for %s\n", path);
 		return NULL;
 	}
-
-	((byte *)buf)[len] = 0;
 
 #ifndef SERVERONLY
 	Draw_BeginDisc ();
 #endif
-
-	VFS_READ(f, buf, len, &err);
+	count = len ? VFS_READ(f, buf, len, &err) : 0;
 	VFS_CLOSE(f);
-
 #ifndef SERVERONLY
 	Draw_EndDisc ();
 #endif
 
+	if (count != len) {
+		if (memory == FS_LOAD_HUNK) {
+			Hunk_FreeToLowMark(mark);
+		}
+		else if (memory == FS_LOAD_TEMP) {
+			Hunk_TempFlush();
+		}
+		else {
+			Q_free(buf);
+		}
+		return NULL;
+	}
+
+	buf[len] = 0;
+	if (file_length) {
+		*file_length = len;
+	}
 	return buf;
 }
 
@@ -445,7 +393,7 @@ vfsfile_t *FS_OpenInstalledGameFile(const char *path, const char **search_path, 
 {
 	const char *found = NULL;
 	// Configs may be added outside the engine while the file cache is active.
-	vfsfile_t *vf = FS_OpenVFSInternal(path, "rb", FS_GAME, false, &found);
+	vfsfile_t *vf = FS_OpenVFSInternal(path, "rb", FS_GAME, false, &found, NULL);
 
 	if (refused) {
 		*refused = false;
@@ -554,10 +502,6 @@ static int FS_AddPak(char *pathto, char *pakname, searchpath_t *search, searchpa
 		else if (strcasecmp(ext, "pk4") == 0)
 			funcs = &zipfilefuncs;
 #endif	// WITH_ZIP
-#ifdef DOOMWADS
-		else if (strcasecmp(ext, "wad") == 0)
-			funcs = &doomwadfilefuncs;
-#endif
 		else
 		{
 			Com_Printf("Unknown pak file type");
@@ -580,23 +524,10 @@ static int FS_AddPak(char *pathto, char *pakname, searchpath_t *search, searchpa
 		return -1;
 	}
 	snprintf (pakfile, sizeof(pakfile), "%s%s/", pathto, pakname);
-	FS_AddPathHandle(pakfile, funcs, handle, true, false, FS_LOAD_FILE_ALL);
+	FS_AddPathHandle(pakfile, funcs, handle, true, FS_LOAD_FILE_ALL);
 
 	return 0;
 }
-
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
-static qbool FS_RemovePak (const char *pakfile) {
-	searchpath_t *cur = fs_searchpaths;
-	qbool ret = false;
-
-	while (cur) {
-		cur = cur->next;
-	}
-
-	return ret;
-}
-#endif
 
 // ==============
 // FS_AddUserPaks
@@ -604,7 +535,7 @@ static qbool FS_RemovePak (const char *pakfile) {
 // Reads the pak.lst from the give directory
 // and adds the given paks
 
-static void FS_AddUserPaks(char *dir, searchpath_t *parent, FS_Load_File_Types loadstuff)
+static void FS_AddUserPaks(char *dir, searchpath_t *parent)
 {
 	FILE	*f;
 	char	pakfile[MAX_OSPATH];
@@ -653,7 +584,7 @@ static void FS_MountDirectory(const char *dir, FS_Load_File_Types loadstuff)
 	char prefix[MAX_OSPATH];
 
 	if (*dir && FS_FormatOSPath(prefix, sizeof(prefix), "%s/", dir)) {
-		FS_AddPathHandle(prefix, &osfilefuncs, Q_strdup(dir), false, false, loadstuff);
+		FS_AddPathHandle(prefix, &osfilefuncs, Q_strdup(dir), false, loadstuff);
 	}
 }
 
@@ -851,17 +782,13 @@ void FS_InitFilesystemEx( qbool guess_cwd ) {
 	}
 	else
 #endif
-	if ((i = COM_CheckParm(FS_BASEDIR_ARGUMENT)) && i < COM_Argc() - 1) {
+	if ((i = COM_CheckParm(cmdline_param_filesystem_basedir)) && i < COM_Argc() - 1) {
 		// -basedir <path>
 		// Overrides the system supplied base directory (under id1)
 		strlcpy (com_basedir, COM_Argv(i + 1), sizeof(com_basedir));
 	}
 	else {
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
 		Sys_getcwd(com_basedir, sizeof(com_basedir) - 1);
-#else
-		strlcpy(com_basedir, ".", sizeof(com_basedir));
-#endif
 	}
 
 	for (i = 0; i < (int) strlen(com_basedir); i++)
@@ -939,7 +866,7 @@ void FS_InitFilesystemEx( qbool guess_cwd ) {
 #endif
 
 	// the user might want to override default game directory
-	if (!(i = COM_CheckParm(FS_GAME_ARGUMENT))) {
+	if (!(i = COM_CheckParm(cmdline_param_filesystem_game))) {
 		i = COM_FindParm("+gamedir");
 	}
 	if (i && i < COM_Argc() - 1 && !FS_SetGamedir(COM_Argv(i + 1), true)) {
@@ -1009,27 +936,52 @@ char *FS_LegacyDir(char *media_dir)
 //=============================================================================
 // VFS
 
-void VFS_CHECKCALL (struct vfsfile_s *vf, void *fld, char *emsg) {
+static void VFS_CHECKCALL(void *fld, const char *emsg) {
 	if (!fld)
 		Sys_Error("%s", emsg);
 }
 
-void VFS_CLOSE (struct vfsfile_s *vf) {
+qbool VFS_CLOSE (struct vfsfile_s *vf) {
 	assert(vf);
-	VFS_CHECKCALL(vf, vf->Close, "VFS_CLOSE");
-	vf->Close(vf);
+	VFS_CHECKCALL(vf->Close, "VFS_CLOSE");
+	return vf->Close(vf);
 }
 
-unsigned long VFS_TELL (struct vfsfile_s *vf) {
+// Calculate a position within a bounded stream without overflowing on addition.
+int64_t VFS_SeekPosition(int64_t current, int64_t length, int64_t offset, int whence)
+{
+	int64_t base;
+
+	switch (whence) {
+		case SEEK_SET: base = 0; break;
+		case SEEK_CUR: base = current; break;
+		case SEEK_END: base = length; break;
+		default: return -1;
+	}
+
+	if (base < 0 || base > length || offset < -base || offset > length - base) {
+		return -1;
+	}
+	return base + offset;
+}
+
+int64_t VFS_TELL (struct vfsfile_s *vf) {
 	assert(vf);
-	VFS_CHECKCALL(vf, vf->Tell, "VFS_TELL");
+	VFS_CHECKCALL(vf->Tell, "VFS_TELL");
 	return vf->Tell(vf);
 }
 
-unsigned long VFS_GETLEN (struct vfsfile_s *vf) {
+int64_t VFS_GETLEN (struct vfsfile_s *vf) {
 	assert(vf);
-	VFS_CHECKCALL(vf, vf->GetLen, "VFS_GETLEN");
+	VFS_CHECKCALL(vf->GetLen, "VFS_GETLEN");
 	return vf->GetLen(vf);
+}
+
+// For callers that read a whole file with one VFS_READ.
+int VFS_SingleReadSize(vfsfile_t *vf)
+{
+	int64_t length = VFS_GETLEN(vf);
+	return length < 0 || length > INT_MAX ? -1 : (int)length;
 }
 
 /**
@@ -1041,29 +993,58 @@ unsigned long VFS_GETLEN (struct vfsfile_s *vf) {
  * Upon successful completion, VFS_SEEK(), returns 0.
  * Otherwise, -1 is returned
  */
-int VFS_SEEK (struct vfsfile_s *vf, unsigned long pos, int whence) {
+int VFS_SEEK (struct vfsfile_s *vf, int64_t pos, int whence) {
 	assert(vf);
-	VFS_CHECKCALL(vf, vf->Seek, "VFS_SEEK");
+	VFS_CHECKCALL(vf->Seek, "VFS_SEEK");
 	return vf->Seek(vf, pos, whence);
 }
 
 int VFS_READ (struct vfsfile_s *vf, void *buffer, int bytestoread, vfserrno_t *err) {
 	assert(vf);
-	VFS_CHECKCALL(vf, vf->ReadBytes, "VFS_READ");
+	VFS_CHECKCALL(vf->ReadBytes, "VFS_READ");
 	return vf->ReadBytes(vf, buffer, bytestoread, err);
+}
+
+// Read a finite file in int-sized chunks. A short read can still make progress.
+qbool VFS_ReadExact(vfsfile_t *file, void *buffer, size_t size)
+{
+	byte *out = buffer;
+
+	while (size) {
+		int wanted = (int)min(size, (size_t)INT_MAX);
+		int count = VFS_READ(file, out, wanted, NULL);
+
+		if (count <= 0 || count > wanted) {
+			return false;
+		}
+		out += count;
+		size -= count;
+	}
+	return true;
 }
 
 // FIXME: bytestowrite should be size_t
 int VFS_WRITE (struct vfsfile_s *vf, const void *buffer, int bytestowrite) {
 	assert(vf);
-	VFS_CHECKCALL(vf, vf->WriteBytes, "VFS_WRITE");
+	VFS_CHECKCALL(vf->WriteBytes, "VFS_WRITE");
 	return vf->WriteBytes(vf, buffer, bytestowrite);
 }
 
-void VFS_FLUSH (struct vfsfile_s *vf) {
-	assert(vf);
-	if(vf->Flush)
-		vf->Flush(vf);
+// A short file write is an error. Retrying could hide a stream failure.
+qbool VFS_WriteExact(vfsfile_t *file, const void *buffer, size_t size)
+{
+	const byte *in = buffer;
+
+	while (size) {
+		int wanted = (int)min(size, (size_t)INT_MAX);
+
+		if (VFS_WRITE(file, in, wanted) != wanted) {
+			return false;
+		}
+		in += wanted;
+		size -= wanted;
+	}
+	return true;
 }
 
 // return null terminated string
@@ -1074,18 +1055,14 @@ char *VFS_GETS(struct vfsfile_s *vf, char *buffer, int buflen)
 	int len = buflen-1;
 
 	assert(vf);
-	VFS_CHECKCALL(vf, vf->ReadBytes, "VFS_GETS");
+	VFS_CHECKCALL(vf->ReadBytes, "VFS_GETS");
 
-//	if (len == 0)
-//		return NULL;
-
-// FIXME: I am not sure how to handle this better
 	if (len <= 0)
 		Sys_Error("VFS_GETS: len <= 0");
 
 	while (len > 0)
 	{
-		if (!VFS_READ(vf, &in, 1, NULL))
+		if (VFS_READ(vf, &in, 1, NULL) != 1)
 		{
 			if (len == buflen-1)
 				return NULL;
@@ -1210,9 +1187,13 @@ enum {
 static unsigned int fs_indexing_flags;
 static unsigned int fs_unindexed_override_roots;
 
+static qbool fs_indexing_incomplete;
+static qbool fs_hash_incomplete;
+
 // Directory permissions can allow opening a known path without listing it.
 void FS_IndexIncomplete(void)
 {
+	fs_indexing_incomplete = true;
 	fs_unindexed_override_roots |= fs_indexing_flags;
 }
 
@@ -1242,9 +1223,9 @@ static unsigned int FS_OverrideFlags(const searchpath_t *search)
 	return flags;
 }
 
-// The index skips dot names, uses single separators and compares bytes.
+// The directory index skips dot names, uses single separators and compares bytes.
 // An OS may also match a different Unicode spelling of the same name.
-static qbool FS_CanIndexOverrideName(const char *name)
+static qbool FS_CanIndexLooseName(const char *name)
 {
 	const char *p;
 	for (p = name; *p; ++p) {
@@ -1263,7 +1244,7 @@ static fs_bucket_t *FS_GetFileBucket(const char *name)
 
 static unsigned int FS_OverrideMask(const char *filename, qbool *use_cache, const fs_bucket_t **entry)
 {
-	*use_cache = *use_cache && fs_cache.value && FS_CanIndexOverrideName(filename);
+	*use_cache = *use_cache && fs_cache.value && FS_CanIndexLooseName(filename);
 	if (!*use_cache) {
 		return FS_OVERRIDE_MASK;
 	}
@@ -1271,6 +1252,10 @@ static unsigned int FS_OverrideMask(const char *filename, qbool *use_cache, cons
 		FS_RebuildFSHash();
 	}
 	*entry = FS_GetFileBucket(filename);
+	// On an incomplete index miss, preserve the full loose override order.
+	if (!*entry && fs_hash_incomplete) {
+		return FS_OVERRIDE_MASK;
+	}
 	return fs_unindexed_override_roots | (*entry ? (*entry)->flags & FS_OVERRIDE_MASK : 0);
 }
 
@@ -1302,7 +1287,34 @@ static void FS_OverrideDirectories(unsigned int mask, fs_override_dirs_t *list)
 	}
 }
 
-static vfsfile_t *FS_OpenLooseOverride(const char *filename, unsigned int mask, const char **search_path)
+// Leaves the id empty when the file's state can't be read, and while the file is
+// so new that another change could leave it with the same times.
+static void FS_LocateLooseFile(vfsfile_t *file, const char *dir, const char *filename, fs_location_t *location)
+{
+	int64_t newest = (int64_t)time(NULL) - 2;
+	vfsosstate_t state;
+
+	if (!VFSOS_GetState(file, &state) || state.mtime > newest || state.ctime > newest ||
+		!FS_FormatOSPath(location->id, sizeof(location->id), "file %" PRId64 " %" PRId64 " %" PRId64 " %s/%s",
+			state.mtime, state.ctime, state.size, dir, filename)) {
+		location->id[0] = '\0';
+	}
+}
+
+// The mount number tells apart archives that took turns at the same path.
+static void FS_LocateArchiveEntry(const flocation_t *loc, fs_location_t *location)
+{
+	const char *archive = FS_SearchPathName(loc->search);
+	struct stat st;
+	int64_t mtime = stat(archive, &st) == 0 ? (int64_t)st.st_mtime : 0;
+
+	if (!FS_FormatOSPath(location->id, sizeof(location->id), "pack %u %" PRId64 " %d %" PRId64 " %s",
+			loc->search->mount, mtime, loc->index, loc->len, archive)) {
+		location->id[0] = '\0';
+	}
+}
+
+static vfsfile_t *FS_OpenLooseOverride(const char *filename, unsigned int mask, const char **search_path, fs_location_t *location)
 {
 	fs_override_dirs_t list;
 	int i;
@@ -1324,6 +1336,9 @@ static vfsfile_t *FS_OpenLooseOverride(const char *filename, unsigned int mask, 
 						break;
 					}
 				}
+			}
+			if (location) {
+				FS_LocateLooseFile(file, list.dirs[i], filename, location);
 			}
 			return file;
 		}
@@ -1385,7 +1400,7 @@ qbool FS_FormatOSPath(char *out, size_t size, const char *format, ...)
  * Open a file using the lookup rules for relativeto. Return NULL on failure.
  */
 static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativeto_t relativeto,
-                                   qbool use_cache, const char **search_path)
+                                   qbool use_cache, const char **search_path, fs_location_t *location)
 {
 #ifdef SERVERONLY
 	char cleanpath[MAX_OSPATH];
@@ -1401,7 +1416,7 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 
 	normalized = relativeto == FS_NONE_OS ? NULL : FS_CopyPathWithForwardSlashes(filename);
 	if (normalized) {
-		vfs = FS_OpenVFSInternal(normalized, mode, relativeto, use_cache, search_path);
+		vfs = FS_OpenVFSInternal(normalized, mode, relativeto, use_cache, search_path, location);
 		Q_free(normalized);
 		return vfs;
 	}
@@ -1430,12 +1445,13 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 			return NULL;
 		}
 		if (!FS_UnsafeFilename(filename) && !FS_HasAmbiguousWindowsPath(filename)) {
-			unsigned int mask = FS_OverrideMask(filename, &use_cache, &entry);
-			vfs = FS_OpenLooseOverride(filename, mask, search_path);
+			qbool use_override_cache = use_cache;
+			unsigned int mask = FS_OverrideMask(filename, &use_override_cache, &entry);
+			vfs = FS_OpenLooseOverride(filename, mask, search_path, location);
 			if (vfs) {
 				return vfs;
 			}
-			if (use_cache && !entry) {
+			if (use_override_cache && !entry && !fs_hash_incomplete) {
 #if defined(WITH_ZIP) && !defined(SERVERONLY)
 				return FS_OpenBuiltinEmoticon(filename);
 #else
@@ -1448,10 +1464,18 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 		if (mode[0] != 'r') {
 			return FS_OpenVFS(filename, mode, FS_GAME_OS);
 		}
-		if (FS_LocateFile(filename, FSLFRT_IFFOUND, &loc, use_cache, false, entry)) {
+		if (FS_LocateFile(filename, &loc, use_cache, false, entry)) {
 			vfs = loc.search->funcs->OpenVFS(loc.search->handle, &loc, mode);
 			if (vfs && search_path) {
 				*search_path = loc.search->handle;
+			}
+			if (vfs && location) {
+				if (loc.search->funcs == &osfilefuncs) {
+					FS_LocateLooseFile(vfs, loc.search->handle, loc.rawname, location);
+				}
+				else {
+					FS_LocateArchiveEntry(&loc, location);
+				}
 			}
 		}
 #if defined(WITH_ZIP) && !defined(SERVERONLY)
@@ -1469,182 +1493,131 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 
 vfsfile_t *FS_OpenVFS(const char *filename, char *mode, relativeto_t relativeto)
 {
-	return FS_OpenVFSInternal(filename, mode, relativeto, true, NULL);
+	return FS_OpenVFSInternal(filename, mode, relativeto, true, NULL, NULL);
 }
 
-
-
-// VFS
-//======================================================================================================
-
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
-typedef enum { PAKOP_ADD, PAKOP_REM } pak_operation_t;
-
-static qbool FS_PakOperation(char* pakfile, pak_operation_t op)
+// Opens a file for reading as FS_OpenVFS does. The id of location is empty
+// when it is not known which copy was opened, as with FS_NONE_OS and FS_GAME_OS,
+// and for a loose file that changed within the last second or so.
+vfsfile_t *FS_OpenVFSLocated(const char *filename, relativeto_t relativeto, fs_location_t *location)
 {
-	switch (op) {
-	case PAKOP_REM: return FS_RemovePak(pakfile);
-	case PAKOP_ADD: return false; // VFS-FIXME: return FS_AddPak(pakfile);
-	}
-
-	return false;
+	location->id[0] = '\0';
+	return FS_OpenVFSInternal(filename, "rb", relativeto, true, NULL, location);
 }
-
-static qbool FS_PakOper_NoPath(char* pakfile, pak_operation_t op)
-{
-	char pathbuf[MAX_OSPATH];
-
-	if (op != PAKOP_REM) // do not allow removing e.g. "pak"
-		if (FS_PakOperation(pakfile, op)) return true;
-
-	// This is nonstandard, therefore should be discussed first
-	// snprintf(pathbuf, sizeof(pathbuf), "addons/%s.pak", pakfile);
-	// if (FS_PakOperation(pathbuf, op)) return true;
-
-	snprintf(pathbuf, sizeof(pathbuf), "ezquake/%s.pak", pakfile);
-	if (FS_PakOperation(pathbuf, op)) return true;
-
-	snprintf(pathbuf, sizeof(pathbuf), "qw/%s.pak", pakfile);
-	if (FS_PakOperation(pathbuf, op)) return true;
-
-	snprintf(pathbuf, sizeof(pathbuf), "id1/%s.pak", pakfile);
-	if (FS_PakOperation(pathbuf, op)) return true;
-
-	return false;
-}
-
-static void FS_PakOper_Process(pak_operation_t op)
-{
-	int i;
-	int c = Cmd_Argc();
-
-#ifndef SERVERONLY
-	if (cls.state != ca_disconnected && !cls.demoplayback && !cls.mvdplayback) {
-		Com_Printf("This command cannot be used while connected\n");
-		return;
-	}
-#endif
-	if (c < 2) {
-		Com_Printf("Usage: %s <pakname> [<pakname> [<pakname> ...]\n", Cmd_Argv(0));
-		return;
-	}
-
-	for (i = 1; i < c; i++)
-	{
-		if (FS_PakOper_NoPath(Cmd_Argv(i), op)) {
-			Com_Printf("Pak %s has been %s\n", Cmd_Argv(i), op == PAKOP_ADD ? "added" : "removed");
-			Cache_Flush();
-		}
-		else Com_Printf("Pak not %s\n", op == PAKOP_ADD ? "added" : "removed");
-	}
-}
-
-void FS_PakAdd_f(void) { FS_PakOper_Process(PAKOP_ADD); }
-void FS_PakRem_f(void) { FS_PakOper_Process(PAKOP_REM); }
-
-#define CHUNK 16384
-#endif
 
 #if defined(WITH_ZLIB) && !defined(SERVERONLY)
 
-int FS_GZipPack (char *source_path,
-				  char *destination_path,
-				  qbool overwrite)
+#define CHUNK 16384
+
+// The file browser deletes the source on success. Both callers create the
+// destination exclusively and close it before reporting the result here.
+static int FS_GZipFinish(FILE *source, char *destination_path, qbool complete)
 {
-	FILE *source			= NULL;
-	gzFile gzip_destination = NULL;
-
-	// Open source file.
-	source = fopen (source_path, "rb");
-
-	// Failed to open source.
-	if (!source_path)
-	{
-		return 0;
+	if (ferror(source)) {
+		complete = false;
 	}
-
-	// Check if the destination file exists and
-	// if we're allowed to overwrite it.
-	if (COM_FileExists (destination_path) && !overwrite)
-	{
-		return 0;
+	if (fclose(source) != 0) {
+		complete = false;
 	}
-
-	// Create the path for the destination.
-	FS_CreatePath (COM_SkipPathWritable (destination_path));
-
-	// Open destination file.
-	gzip_destination = gzopen (destination_path, "wb");
-
-	// Failed to open destination.
-	if (!gzip_destination)
-	{
-		return 0;
+	if (!complete) {
+		Sys_remove(destination_path);
 	}
-
-	// Pack.
-	{
-		unsigned char inbuf[CHUNK];
-		int bytes_read = 0;
-
-		while ((bytes_read = (int)fread (inbuf, 1, (int)sizeof(inbuf), source)) > 0)
-		{
-			gzwrite (gzip_destination, inbuf, bytes_read);
-		}
-
-		fclose (source);
-		gzclose (gzip_destination);
-	}
-
-	return 1;
+	return complete;
 }
 
-//
-// Unpack a .gz file.
-//
-int FS_GZipUnpack (char *source_path,		// The path to the compressed source file.
-					char *destination_path, // The destination file path.
-					qbool overwrite)		// Overwrite the destination file if it exists?
+int FS_GZipPack(char *source_path, char *destination_path)
 {
-	FILE *dest		= NULL;
-	int retval		= 0;
+	unsigned char buffer[CHUNK];
+	size_t count;
+	FILE *source = fopen(source_path, "rb");
+	gzFile dest;
+	int close_status;
 
-	// Check if the destination file exists and
-	// if we're allowed to overwrite it.
-	if (COM_FileExists(destination_path) && !overwrite) {
+	if (!source) {
 		return 0;
 	}
 
-	// Create the path for the destination.
-	FS_CreatePath(COM_SkipPathWritable(destination_path));
-
-	// Open destination.
-	dest = fopen(destination_path, "wb");
-
-	// Failed to open the file for writing.
+	dest = gzopen(destination_path, "wbx");
 	if (!dest) {
+		fclose(source);
 		return 0;
 	}
 
-	// Unpack.
-	{
-		unsigned char out[CHUNK];
-		gzFile gzip_file = gzopen (source_path, "rb");
-		if (gzip_file == NULL) {
-			fclose(dest);
-			Sys_remove(destination_path);
-			return 0;
+	while ((count = fread(buffer, 1, sizeof(buffer), source)) > 0) {
+		if (gzwrite(dest, buffer, (unsigned)count) != (int)count) {
+			break;
 		}
-
-		while ((retval = gzread (gzip_file, out, CHUNK)) > 0) {
-			fwrite (out, 1, retval, dest);
-		}
-
-		gzclose (gzip_file);
-		fclose (dest);
 	}
 
-	return 1;
+	close_status = gzclose(dest);
+	return FS_GZipFinish(source, destination_path, count == 0 && close_status == Z_OK);
+}
+
+// gzread can report clean EOF for a truncated stream that fills the output
+// buffer exactly. Require a verified trailer for every concatenated member.
+static qbool FS_GZipInflate(FILE *source, FILE *dest)
+{
+	unsigned char input[CHUNK], output[CHUNK];
+	z_stream stream = { 0 };
+	int status = Z_OK;
+	qbool complete = false;
+
+	if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) {
+		return false;
+	}
+
+	for (;;) {
+		size_t produced;
+
+		if (!stream.avail_in) {
+			stream.next_in = input;
+			stream.avail_in = (uInt)fread(input, 1, sizeof(input), source);
+			if (!stream.avail_in) {
+				complete = status == Z_STREAM_END;
+				break;
+			}
+		}
+
+		if (status == Z_STREAM_END && inflateReset(&stream) != Z_OK) {
+			break;
+		}
+		stream.next_out = output;
+		stream.avail_out = sizeof(output);
+		status = inflate(&stream, Z_NO_FLUSH);
+		if (status != Z_OK && status != Z_STREAM_END) {
+			break;
+		}
+
+		produced = sizeof(output) - stream.avail_out;
+		if (fwrite(output, 1, produced, dest) != produced) {
+			break;
+		}
+	}
+
+	return inflateEnd(&stream) == Z_OK && complete;
+}
+
+int FS_GZipUnpack(char *source_path, char *destination_path)
+{
+	FILE *source = fopen(source_path, "rb");
+	FILE *dest;
+	qbool complete;
+
+	if (!source) {
+		return 0;
+	}
+
+	dest = Sys_FOpenExclusive(destination_path);
+	if (!dest) {
+		fclose(source);
+		return 0;
+	}
+
+	complete = FS_GZipInflate(source, dest) && !ferror(dest);
+	if (fclose(dest) != 0) {
+		complete = false;
+	}
+	return FS_GZipFinish(source, destination_path, complete);
 }
 
 #define GZIP_MEMORY_DEFAULT   (4 * 1024 * 1024)
@@ -1698,618 +1671,7 @@ void* FS_GZipUnpackToMemory(char* source_path, size_t* unpacked_length)
 	}
 }
 
-//
-// Inflates source file into the dest file. (Stolen from a zlib example :D) ... NOT the same as gzip!
-//
-int FS_ZlibInflate(FILE *source, FILE *dest)
-{
-	int ret = 0;
-	unsigned have = 0;
-	z_stream strm;
-	unsigned char in[CHUNK];
-	unsigned char out[CHUNK];
-
-	// Allocate inflate state.
-	strm.zalloc		= Z_NULL;
-	strm.zfree		= Z_NULL;
-	strm.opaque		= Z_NULL;
-	strm.avail_in	= 0;
-	strm.next_in	= Z_NULL;
-	ret				= inflateInit(&strm);
-
-	if (ret != Z_OK)
-	{
-		return ret;
-	}
-
-	// Decompress until deflate stream ends or end of file.
-	do
-	{
-		strm.avail_in = (int)fread(in, 1, CHUNK, source);
-
-		if (ferror(source))
-		{
-			(void)inflateEnd(&strm);
-			return Z_ERRNO;
-		}
-
-		if (strm.avail_in == 0)
-		{
-			break;
-		}
-
-		strm.next_in = in;
-
-		// Run inflate() on input until output buffer not full.
-		do
-		{
-			strm.avail_out = CHUNK;
-			strm.next_out = out;
-			ret = inflate(&strm, Z_NO_FLUSH);
-
-			// State not clobbered.
-			assert(ret != Z_STREAM_ERROR);
-
-			switch (ret)
-			{
-				case Z_NEED_DICT:
-					ret = Z_DATA_ERROR; // Fall through.
-				case Z_DATA_ERROR:
-				case Z_MEM_ERROR:
-					(void)inflateEnd(&strm);
-					return ret;
-			}
-
-			have = CHUNK - strm.avail_out;
-
-			if (fwrite(out, 1, have, dest) != have || ferror(dest))
-			{
-				(void)inflateEnd(&strm);
-				return Z_ERRNO;
-			}
-		} while (strm.avail_out == 0);
-
-		// Done when inflate() says it's done
-	} while (ret != Z_STREAM_END);
-
-	// Clean up and return.
-	(void)inflateEnd(&strm);
-
-	return (ret == Z_STREAM_END) ? Z_OK : Z_DATA_ERROR;
-}
-
-//
-// Unpack a zlib file. ... NOT the same as gzip!
-//
-int FS_ZlibUnpack (char *source_path,		// The path to the compressed source file.
-					char *destination_path, // The destination file path.
-					qbool overwrite)		// Overwrite the destination file if it exists?
-{
-	FILE *source	= NULL;
-	FILE *dest		= NULL;
-	int retval		= 0;
-
-	// Open source.
-	if (FS_FOpenPathFile (source_path, &source) < 0 || !source)
-	{
-		return 0;
-	}
-
-	// Check if the destination file exists and
-	// if we're allowed to overwrite it.
-	if (COM_FileExists (destination_path) && !overwrite)
-	{
-		fclose (source);
-		return 0;
-	}
-
-	// Create the path for the destination.
-	FS_CreatePath (COM_SkipPathWritable (destination_path));
-
-	// Open destination.
-	dest = fopen (destination_path, "wb");
-
-	// Failed to open the file for writing.
-	if (!dest)
-	{
-		return 0;
-	}
-
-	// Unpack.
-	retval = FS_ZlibInflate (source, dest);
-
-	fclose (source);
-	fclose (dest);
-
-	return (retval != Z_OK) ? 0 : 1;
-}
-
-/*
-//
-// Unpack a zlib file to a temp file... NOT the same as gzip!
-//
-int FS_ZlibUnpackToTemp (char *source_path,		// The compressed source file.
-						  char *unpack_path,		// A buffer that will contain the path to the unpacked file.
-						  int unpack_path_size,		// The size of the buffer.
-						  char *append_extension)	// The extension if any that should be appended to the filename.
-{
-	int retval;
-	// Get a unique temp filename.
-	if (COM_GetUniqueTempFilename (NULL, unpack_path, unpack_path_size, true) < 0)
-	{
-		return 0;
-	}
-
-	// Delete the existing temp file (it is created when the filename is received above).
-	retval = unlink (unpack_path);
-	if (retval == -1 && qerrno != ENOENT)
-	{
-		unpack_path[0] = 0;
-		return 0;
-	}
-
-	// Append the extension if any.
-	if (append_extension != NULL)
-	{
-		char tmp_path[MAX_OSPATH];
-		snprintf(&tmp_path[0], sizeof(tmp_path), "%s%s", unpack_path, append_extension);
-		strlcpy (unpack_path, tmp_path, unpack_path_size);
-	}
-
-	// Unpack the file.
-	if (!FS_ZlibUnpack (source_path, unpack_path, true))
-	{
-		unpack_path[0] = 0;
-		return 0;
-	}
-
-	return 1;
-}
-*/
-
 #endif // WITH_ZLIB
-
-#if defined(WITH_ZIP) && !defined(SERVERONLY)
-
-#define ZIP_WRITEBUFFERSIZE (8192)
-
-void* FS_ZipUnpackOneFileToMemory(
-	unzFile zip_file,
-	const char *filename_inzip,
-	qbool case_sensitive,
-	qbool keep_path,
-	const char *password,
-	size_t* unpacked_length
-)
-{
-	char			filename[MAX_PATH_LENGTH];
-	unz_file_info	file_info;
-	byte*           extracted_file = NULL;
-	unsigned int    position = 0;
-
-	if (filename_inzip == NULL || zip_file == NULL) {
-		return NULL;
-	}
-
-	// Locate the file.
-	if (unzLocateFile(zip_file, filename_inzip, case_sensitive) != UNZ_OK) {
-		return NULL;
-	}
-
-	// unzLocateFile has set the current file
-	if (unzGetCurrentFileInfo(zip_file, &file_info, filename, sizeof(filename), NULL, 0, NULL, 0) != UNZ_OK) {
-		return NULL;
-	}
-
-	extracted_file = Q_malloc(file_info.uncompressed_size);
-	if (extracted_file == NULL) {
-		return NULL;
-	}
-	*unpacked_length = file_info.uncompressed_size;
-
-	//
-	// Extract the file.
-	//
-	{
-#define	EXPECTED_BYTES_READ	1
-		int	bytes_read = 0;
-
-		//
-		// Open the zip file.
-		//
-		if (unzOpenCurrentFilePassword(zip_file, password) != UNZ_OK) {
-			return NULL;
-		}
-
-		//
-		// Write the decompressed file to the destination.
-		//
-		do
-		{
-			if (position >= file_info.uncompressed_size) {
-				break;
-			}
-
-			// Read the decompressed data from the zip file.
-			bytes_read = unzReadCurrentFile(zip_file, extracted_file + position, file_info.uncompressed_size - position);
-
-			if (bytes_read > 0) {
-				position += bytes_read;
-			}
-		} while (bytes_read > 0);
-
-		//
-		// Close the zip file
-		//
-		unzCloseCurrentFile(zip_file);
-	}
-
-	return extracted_file;
-}
-
-int FS_ZipBreakupArchivePath (char *archive_extension,			// The extension of the archive type we're looking fore "zip" for example.
-							   char *path,						// The path that should be broken up into parts.
-							   char *archive_path,				// The buffer that should contain the archive path after the breakup.
-							   int archive_path_size,			// The size of the archive path buffer.
-							   char *inzip_path,				// The buffer that should contain the inzip path after the breakup.
-							   int inzip_path_size)				// The size of the inzip path buffer.
-{
-	char *archive_path_found = NULL;
-	char *inzip_path_found = NULL;
-	char regexp[MAX_PATH];
-	size_t result_length = 0;
-
-	snprintf(regexp, sizeof(regexp), "(.*?\\.%s)(\\\\|/)(.*)", archive_extension);
-
-	// Get the archive path.
-	if (Utils_RegExpGetGroup (regexp, path, (const char **) &archive_path_found, &result_length, 1))
-	{
-		strlcpy (archive_path, archive_path_found, archive_path_size);
-
-		// Get the path of the demo in the zip.
-		if (Utils_RegExpGetGroup (regexp, path, (const char **) &inzip_path_found, &result_length, 3))
-		{
-			strlcpy (inzip_path, inzip_path_found, inzip_path_size);
-			Utils_RegExpFreeSubstring(archive_path_found);
-			Utils_RegExpFreeSubstring(inzip_path_found);
-			return 1;
-		}
-	}
-
-	Utils_RegExpFreeSubstring(archive_path_found);
-	Utils_RegExpFreeSubstring(inzip_path_found);
-
-	return -1;
-}
-
-//
-// Does the given path point to a zip file?
-//
-qbool FS_IsArchive (char *zip_path)
-{
-	return (!strcasecmp(COM_FileExtension (zip_path), "zip"));
-}
-
-unzFile FS_ZipUnpackOpenFile (const char *zip_path)
-{
-	return unzOpen (zip_path);
-}
-
-int FS_ZipUnpackCloseFile (unzFile zip_file)
-{
-	if (zip_file == NULL)
-	{
-		return UNZ_OK;
-	}
-
-	return unzClose (zip_file);
-}
-
-//
-// Creates a directory entry from a unzip fileinfo struct.
-//
-static void FS_ZipMakeDirent (sys_dirent *ent, char *filename_inzip, unz_file_info *unzip_fileinfo)
-{
-	// Save the name.
-    strlcpy(ent->fname, filename_inzip, sizeof(ent->fname));
-    ent->fname[MAX_PATH_LENGTH-1] = 0;
-
-	// TODO : Zip size is unsigned long, dir entry unsigned int, data loss possible for really large files.
-	ent->size = (unsigned int)unzip_fileinfo->uncompressed_size;
-
-    // Get the filetime.
-	ent->time.wYear = unzip_fileinfo->tmu_date.tm_year;
-	ent->time.wMonth = unzip_fileinfo->tmu_date.tm_mon + 1;
-	ent->time.wDay = unzip_fileinfo->tmu_date.tm_mday;
-	ent->time.wHour = unzip_fileinfo->tmu_date.tm_hour;
-	ent->time.wMinute = unzip_fileinfo->tmu_date.tm_min;
-
-	// FIXME: There is no directory structure inside of zip files, but the files are named as if there is.
-	// that is, if the file is in the root it will be named "file" in the zip file info. If it's in a directory
-	// it will be named "dir/file". So we could find out if it's a directory or not by checking the filename here.
-	ent->directory = 0;
-	ent->hidden = 0;
-}
-
-int FS_ZipUnpack(
-	unzFile zip_file,
-	char *destination_path,
-	qbool case_sensitive,
-	qbool keep_path,
-	qbool overwrite,
-	const char *password
-)
-{
-	int error = UNZ_OK;
-	unsigned long file_num = 0;
-	unz_global_info global_info;
-
-	// Get the number of files in the zip archive.
-	error = unzGetGlobalInfo (zip_file, &global_info);
-
-	if (error != UNZ_OK)
-	{
-		return error;
-	}
-
-	for (file_num = 0; file_num < global_info.number_entry; file_num++)
-	{
-		if (FS_ZipUnpackCurrentFile (zip_file, destination_path, case_sensitive, keep_path, overwrite, password) != UNZ_OK)
-		{
-			// We failed to extract a file, so there must be something wrong.
-			break;
-		}
-
-		if ((file_num + 1) < global_info.number_entry)
-		{
-			error = unzGoToNextFile (zip_file);
-
-			if (error != UNZ_OK)
-			{
-				// Either we're at the end or something went wrong.
-				break;
-			}
-		}
-	}
-
-	return error;
-}
-
-int FS_ZipUnpackOneFile (unzFile zip_file,				// The zip file opened with FS_ZipUnpackOpenFile(..)
-						  const char *filename_inzip,	// The name of the file to unpack inside the zip.
-						  const char *destination_path, // The destination path where to extract the file to.
-						  qbool case_sensitive,			// Should we look for the filename case sensitivly?
-						  qbool keep_path,				// Should the path inside the zip be preserved when unpacking?
-						  qbool overwrite,				// Overwrite any existing file with the same name when unpacking?
-						  const char *password)			// The password to use when extracting the file.
-{
-	int	retval = UNZ_OK;
-
-	if (filename_inzip == NULL || zip_file == NULL)
-	{
-		return UNZ_ERRNO;
-	}
-
-	// Locate the file.
-	retval = unzLocateFile (zip_file, filename_inzip, case_sensitive);
-
-	if (retval == UNZ_END_OF_LIST_OF_FILE || retval != UNZ_OK)
-	{
-		return retval;
-	}
-
-	// Unpack the file.
-	FS_ZipUnpackCurrentFile (zip_file, destination_path, case_sensitive, keep_path, overwrite, password);
-
-	return retval;
-}
-
-int FS_ZipUnpackCurrentFile (unzFile zip_file,
-							  const char *destination_path,
-							  qbool case_sensitive,
-							  qbool keep_path,
-							  qbool overwrite,
-							  const char *password)
-{
-	int				error = UNZ_OK;
-	void			*buf = NULL;
-	unsigned int	size_buf = ZIP_WRITEBUFFERSIZE;
-	char			filename[MAX_PATH_LENGTH];
-	unz_file_info	file_info;
-
-	// Nothing to extract from.
-	if (zip_file == NULL)
-	{
-		return UNZ_ERRNO;
-	}
-
-	// Get the file info (including the filename).
-	error = unzGetCurrentFileInfo (zip_file, &file_info, filename, sizeof(filename), NULL, 0, NULL, 0);
-
-	if (error != UNZ_OK)
-	{
-		goto finish;
-	}
-
-	// Should the path in the zip file be preserved when extracting or not?
-	if (!keep_path)
-	{
-		// Only keep the filename.
-		strlcpy (filename, COM_SkipPath (filename), sizeof(filename));
-	}
-
-	//
-	// Check if the file already exists and create the path if needed.
-	//
-	{
-		char tmp_path[MAX_OSPATH];
-		snprintf(&tmp_path[0], sizeof(tmp_path), "%s/%s", destination_path, filename);
-
-		// Check if the file exists.
-		if (COM_FileExists(tmp_path) && !overwrite) {
-			error = UNZ_ERRNO;
-			goto finish;
-		}
-
-		// Create the destination dir if it doesn't already exist.
-		snprintf(&tmp_path[0], sizeof(tmp_path), "%s%s", destination_path, PATH_SEPARATOR);
-		FS_CreatePath(tmp_path);
-
-		// Create the relative path before extracting.
-		if (keep_path) {
-			snprintf(&tmp_path[0], sizeof(tmp_path), "%s%s%s", destination_path, PATH_SEPARATOR, filename);
-			FS_CreatePath(tmp_path);
-		}
-	}
-
-	//
-	// Extract the file.
-	//
-	{
-		#define	EXPECTED_BYTES_READ	1
-		int	bytes_read	= 0;
-		FILE *fout		= NULL;
-
-		error = UNZ_OK;
-
-		//
-		// Open the zip file.
-		//
-		{
-			error = unzOpenCurrentFilePassword (zip_file, password);
-
-			// Failed opening the zip file.
-			if (error != UNZ_OK)
-			{
-				goto finish;
-			}
-		}
-
-		//
-		// Open the destination file for writing.
-		//
-		{
-			char tmp_path[MAX_OSPATH];
-			snprintf(&tmp_path[0], sizeof(tmp_path), "%s/%s", destination_path, filename);
-			fout = fopen(tmp_path, "wb");
-
-			// Failure.
-			if (fout == NULL)
-			{
-				error = UNZ_ERRNO;
-				goto finish;
-			}
-		}
-
-		//
-		// Write the decompressed file to the destination.
-		//
-		buf = Q_malloc (size_buf);
-		do
-		{
-			// Read the decompressed data from the zip file.
-			bytes_read = unzReadCurrentFile (zip_file, buf, size_buf);
-
-			if (bytes_read > 0)
-			{
-				// Write the decompressed data to the destination file.
-				if (fwrite (buf, bytes_read, EXPECTED_BYTES_READ, fout) != EXPECTED_BYTES_READ)
-				{
-					// We failed to write the specified number of bytes.
-					error = UNZ_ERRNO;
-					fclose (fout);
-					unzCloseCurrentFile (zip_file);
-					goto finish;
-				}
-			}
-		}
-		while (bytes_read > 0);
-
-		//
-		// Close the zip file + destination file.
-		//
-		{
-			if (fout)
-			{
-				fclose (fout);
-			}
-
-			unzCloseCurrentFile (zip_file);
-		}
-
-		// TODO : Change file date for the file.
-	}
-
-finish:
-	Q_free (buf);
-
-	return error;
-}
-
-// Gets the details about the file and save them in the sys_dirent struct.
-static int FS_ZipGetDetails (unzFile zip_file, sys_dirent *ent)
-{
-	int error = UNZ_OK;
-	char filename_inzip[MAX_PATH_LENGTH];
-	unz_file_info unzip_fileinfo;
-
-	error = unzGetCurrentFileInfo (zip_file,
-		&unzip_fileinfo,						// File info.
-		filename_inzip, sizeof(filename_inzip), // The files name will be copied to this.
-		NULL, 0, NULL, 0);						// Extras + comment stuff. We don't care about this.
-
-	if (error != UNZ_OK)
-	{
-		return error;
-	}
-
-	// Populate the directory entry object.
-	FS_ZipMakeDirent (ent, filename_inzip, &unzip_fileinfo);
-
-	return error;
-}
-
-int FS_ZipGetFirst (unzFile zip_file, sys_dirent *ent)
-{
-	int error = UNZ_OK;
-
-	// Go to the first file in the zip.
-	if ((error = unzGoToFirstFile (zip_file)) != UNZ_OK)
-	{
-		return error;
-	}
-
-	// Get details.
-	if ((error = FS_ZipGetDetails(zip_file, ent)) != UNZ_OK)
-	{
-		return error;
-	}
-
-	return 1;
-}
-
-int FS_ZipGetNextFile (unzFile zip_file, sys_dirent *ent)
-{
-	int error = UNZ_OK;
-
-	// Get the next file.
-	error = unzGoToNextFile (zip_file);
-
-	if (error == UNZ_END_OF_LIST_OF_FILE || error != UNZ_OK)
-	{
-		return error;
-	}
-
-	// Get details.
-	if ((error = FS_ZipGetDetails(zip_file, ent)) != UNZ_OK)
-	{
-		return error;
-	}
-
-	return 1;
-}
-
-#endif // WITH_ZIP
 
 //============================================================================
 
@@ -2321,20 +1683,9 @@ void FS_InitModuleFS (void)
 	Cmd_AddCommand("fs_dir", FS_Dir_f);
 	Cmd_AddCommand("fs_locate", FS_Locate_f);
 	Cmd_AddCommand("fs_search", FS_ListFiles_f);
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
-	Cmd_AddCommand("fs_loadpak", FS_PakAdd_f);
-	Cmd_AddCommand("fs_removepak", FS_PakRem_f);
-	Cmd_AddCommand("fs_diff", FS_DiffFile_f);
-	Cmd_AddLegacyCommand("loadpak", "fs_loadpak");
-	Cmd_AddLegacyCommand("removepak", "fs_removepak");
 	Cmd_AddLegacyCommand("path", "fs_path");
 	Cmd_AddLegacyCommand("dir", "fs_dir");
 	Cmd_AddLegacyCommand("locate", "fs_locate");
-#else
-	Cmd_AddCommand("path", FS_Path_f);
-	Cmd_AddCommand("dir", FS_Dir_f);
-	Cmd_AddCommand("locate", FS_Locate_f);
-#endif
 
 	Cvar_SetCurrentGroup(CVAR_GROUP_FILESYSTEM);
 	Cvar_Register(&fs_cache);
@@ -2347,38 +1698,13 @@ void FS_InitModuleFS (void)
 	Com_Printf("Initialising quake VFS filesystem\n");
 }
 
-
-/******************************************************************************
- *     TODO:
- ****************************
- * 2) Need to check all the VFS-FIXME's
- * 		D-Kure: I have made comment on the ones I unsure of,
- * 		        others just need the time to do what the comment says.
- *
- * 3) Need to add Sys_EnumerateFiles for sys_mac.c
- * 		D-Kure: I have noooo idea what the mac eqivalent functions are.
- *
- * 4) Replace some of the functions (marked with VFS-XXX) with the ezquake equivlant
- * 		D-Kure: This functions seem to be in common.c and are marked
- * 		        FS_* instead of COM_*.
- *
- * 9) Renaming of lots of the COM_* functions to FS_*
- *
- ****************************
- *     No particular order
- ****************************
- *  - Add tar.gz support
- *  - Replace zipped/tar/tar.gz demo opening with VFS calls
- *
- *****************************************************************************/
-
-static searchpath_t *FS_AddPathHandle(char *probablepath, searchpathfuncs_t *funcs, void *handle, qbool copyprotect, qbool istemporary, FS_Load_File_Types loadstuff)
+static void FS_AddPathHandle(char *probablepath, searchpathfuncs_t *funcs, void *handle, qbool copyprotect, FS_Load_File_Types loadstuff)
 {
 	searchpath_t *search;
 
 	search = (searchpath_t*)Q_malloc (sizeof(searchpath_t));
+	search->mount = ++fs_mounts;
 	search->copyprotected = copyprotect;
-	search->istemporary = istemporary;
 	search->handle = handle;
 	search->funcs = funcs;
 
@@ -2399,14 +1725,8 @@ static searchpath_t *FS_AddPathHandle(char *probablepath, searchpathfuncs_t *fun
 	//we could easily add zip, but it's friendlier not to
 #endif
 
-#ifdef DOOMWADS
-	if (loadstuff & FS_LOAD_FILE_DOOMWAD)
-		FS_AddDataFiles(probablepath, search, "wad", &doomwadfilefuncs);	//q4
-#endif
 	if (loadstuff & FS_LOAD_FROM_PAKLST)
-		FS_AddUserPaks(probablepath, search, loadstuff);
-
-	return search;
+		FS_AddUserPaks(probablepath, search);
 }
 
 /*
@@ -2418,7 +1738,7 @@ FS_Dir_f
 #define FS_DIR_HIDE_EXTENSION 2
 #define FS_DIR_HIDE_SIZE      4
 
-static int FS_Dir_List(char *name, int size, void *parm)
+static int FS_Dir_List(char *name, int64_t size, void *parm)
 {
 	char filename[MAX_QPATH];
 	int options = (int)(intptr_t)parm;
@@ -2437,7 +1757,7 @@ static int FS_Dir_List(char *name, int size, void *parm)
 			Com_Printf("%s\n", name);
 		}
 		else {
-			Com_Printf("%s  (%i)\n", name, size);
+			Com_Printf("%s  (%" PRId64 ")\n", name, size);
 		}
 	}
 	return 1;
@@ -2495,18 +1815,10 @@ void FS_Locate_f (void)
 		return;
 	}
 
-	if (FS_FLocateFile(Cmd_Argv(1), FSLFRT_LENGTH, &loc)>=0)
+	if (FS_FLocateFile(Cmd_Argv(1), &loc))
 	{
-		if (!*loc.rawname)
-		{
-			Com_Printf("File is compressed inside ");
-			loc.search->funcs->PrintPath(loc.search->handle);
-		}
-		else
-		{
-			Com_Printf("Inside %s\n", loc.rawname);
-			loc.search->funcs->PrintPath(loc.search->handle);
-		}
+		Com_Printf("Inside %s\n", loc.rawname);
+		loc.search->funcs->PrintPath(loc.search->handle);
 	}
 	else
 		Com_Printf("Not found\n");
@@ -2577,6 +1889,7 @@ void FS_RebuildFSHash(void)
 
 	fs_hash_dups = 0;
 	fs_hash_files = 0;
+	fs_hash_incomplete = false;
 
 	// Mount deduplication ignores case. A different spelling can name
 	// a separate directory, so probe any root without an exact mount.
@@ -2587,7 +1900,10 @@ void FS_RebuildFSHash(void)
 	{
 		fs_indexing_flags = FS_OverrideFlags(search);
 		fs_unindexed_override_roots &= ~fs_indexing_flags;
+		fs_indexing_incomplete = false;
 		search->funcs->BuildHash(search->handle);
+		search->index_incomplete = fs_indexing_incomplete;
+		fs_hash_incomplete |= search->index_incomplete;
 		fs_indexing_flags = 0;
 	}
 
@@ -2616,18 +1932,18 @@ static qbool FS_RegularFile(const char *dir, const char *name)
 FS_LocateFile
 
 Finds a file in the search path, optionally using the cache.
-FSLF_ReturnType_e selects how the result is returned.
 ============
 */
-static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache, qbool regular_only, const fs_bucket_t *known_entry)
+static qbool FS_LocateFile(const char *filename, flocation_t *loc, qbool use_cache,
+	qbool regular_only, const fs_bucket_t *known_entry)
 {
-	int             depth = 0;
-	int             len;
 	searchpath_t    *search;
 #ifdef SERVERONLY
 	char            cleanpath[MAX_OSPATH];
 #endif
 	void            *pf = NULL;
+	qbool cache_miss = false;
+	qbool probe_dirs = false;
 
 #ifdef SERVERONLY
 	filename = FS_GetCleanPath(filename, cleanpath, sizeof(cleanpath));
@@ -2640,12 +1956,18 @@ static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flo
 		pf = known_entry->bucket.data;
 	}
 	else if (use_cache && fs_cache.value) {
+		// Archive names use the same byte comparison as the hash. Only
+		// loose files need a direct probe for alternate OS spellings.
+		probe_dirs = !FS_CanIndexLooseName(filename);
 		if (filesystemchanged) {
 			FS_RebuildFSHash();
 		}
 		pf = Hash_GetInsensitive(filesystemhash, filename);
 		if (!pf) {
-			goto fail;
+			if (!probe_dirs && !fs_hash_incomplete) {
+				goto fail;
+			}
+			cache_miss = true;
 		}
 	}
 
@@ -2653,52 +1975,43 @@ static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flo
 	// search through the path, one element at a time.
 	//
 	for (search = fs_searchpaths; search; search = search->next) {
-		// Directory enumeration can include pipes. Avoid opening those during fs_search.
-		qbool probe = !regular_only || search->funcs != &osfilefuncs ||
-			((!pf || pf == search->handle) && FS_RegularFile(search->handle, filename));
+		qbool loose = search->funcs == &osfilefuncs;
+		void *hint = loose && (probe_dirs || search->index_incomplete) ? NULL : pf;
+		qbool probe;
 
-		if (probe && search->funcs->FindFile(search->handle, loc, filename, pf)) {
+		// The OS may match a different spelling in a higher-priority
+		// directory. Only archives can be ruled out by this miss.
+		if (cache_miss && !loose) {
+			continue;
+		}
+		// Directory enumeration can include pipes. Avoid opening those during fs_search.
+		probe = !regular_only || !loose ||
+			((!hint || hint == search->handle) && FS_RegularFile(search->handle, filename));
+
+		if (probe && search->funcs->FindFile(search->handle, loc, filename, hint)) {
 			if (loc) {
 				loc->search = search;
-				len = loc->len;
 			}
-			else {
-				len = 0;
-			}
-
-			goto out;
+			return true;
 		}
 
 		// The indexed directory may contain the name with different case.
 		// Search the remaining paths using the original spelling.
-		if (pf == search->handle && search->funcs == &osfilefuncs) {
+		if (loose && pf == search->handle) {
 			pf = NULL;
 		}
-
-		depth += (search->funcs == &osfilefuncs || returntype == FSLFRT_DEPTH_ANYPATH);
 	}
 
 fail:
-	if (loc)
+	if (loc) {
 		loc->search = NULL;
-	depth = 0x7fffffff; // NOTE: weird, we return it on fail in some cases, may cause mistakes by user.
-	len = -1;
-
-out:
-	if (returntype == FSLFRT_IFFOUND) {
-		return len != -1;
 	}
-	else if (returntype == FSLFRT_LENGTH) {
-		return len;
-	}
-	else {
-		return depth;
-	}
+	return false;
 }
 
-int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc)
+qbool FS_FLocateFile(const char *filename, flocation_t *loc)
 {
-	return FS_LocateFile(filename, returntype, loc, true, false, NULL);
+	return FS_LocateFile(filename, loc, true, false, NULL);
 }
 
 // True when the copy of filename that FS_GAME opens comes from the game
@@ -2708,7 +2021,7 @@ qbool FS_FileInGameDir(const char *filename)
 	flocation_t loc;
 	searchpath_t *search;
 
-	if (!FS_FLocateFile(filename, FSLFRT_IFFOUND, &loc)) {
+	if (!FS_FLocateFile(filename, &loc)) {
 		return false;
 	}
 	for (search = fs_searchpaths; search && search != fs_base_searchpaths; search = search->next) {
@@ -2721,11 +2034,16 @@ qbool FS_FileInGameDir(const char *filename)
 
 // Report the actual override source so shared UI images cannot replace a
 // mod's lump simply because another copy exists somewhere in the mod paths.
-vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir)
+vfsfile_t *FS_OpenGameOverrideLocated(const char *filename, qbool *in_gamedir, fs_location_t *location)
 {
 	const char *source = NULL;
 	searchpath_t *search;
-	vfsfile_t *file = FS_OpenVFSInternal(filename, "rb", FS_GAME_OVERRIDE, true, in_gamedir ? &source : NULL);
+	vfsfile_t *file;
+
+	if (location) {
+		location->id[0] = '\0';
+	}
+	file = FS_OpenVFSInternal(filename, "rb", FS_GAME_OVERRIDE, true, in_gamedir ? &source : NULL, location);
 
 	if (in_gamedir) {
 		*in_gamedir = false;
@@ -2739,10 +2057,15 @@ vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir)
 	return file;
 }
 
+vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir)
+{
+	return FS_OpenGameOverrideLocated(filename, in_gamedir, NULL);
+}
+
 // True when the game directory was named with -game on the command line.
 qbool FS_GameDirFromGameParm(void)
 {
-	return COM_CheckParm(FS_GAME_ARGUMENT) != 0;
+	return COM_CheckParm(cmdline_param_filesystem_game) != 0;
 }
 
 #ifndef SERVERONLY
@@ -2772,7 +2095,7 @@ qbool FS_FileInMapPackage(const char *filename)
 		return false;
 	}
 	normalized = FS_CopyPathWithForwardSlashes(filename);
-	found = FS_FLocateFile(normalized ? normalized : filename, FSLFRT_IFFOUND, &loc) && loc.search == map_package;
+	found = FS_FLocateFile(normalized ? normalized : filename, &loc) && loc.search == map_package;
 	Q_free(normalized);
 	return found;
 }
@@ -2876,7 +2199,7 @@ static qbool FS_MapPackage_IsInstalled(const char *name, const char **exts)
 		COM_StripExtension(name, path, sizeof(path));
 		strlcat(path, ".", sizeof(path));
 		strlcat(path, *exts, sizeof(path));
-		if (FS_FLocateFile(path, FSLFRT_IFFOUND, NULL)) {
+		if (FS_FLocateFile(path, NULL)) {
 			return true;
 		}
 	}
@@ -2890,13 +2213,13 @@ static qbool FS_MapPackage_IsLitPath(const char *name)
 	if (!Q_has_prefix(name, "maps/") || strchr(name + 5, '/')) {
 		return false;
 	}
-	return !FS_FLocateFile(va("lits/%s", name + 5), FSLFRT_IFFOUND, NULL);
+	return !FS_FLocateFile(va("lits/%s", name + 5), NULL);
 }
 
 // The server supplies the archive, so it may add map content only. Images need
 // filtering across formats; model replacements are resolved by Mod_LoadModel.
 // Must run before the package is linked.
-static qbool FS_MapPackage_Accept(const char *name, unsigned long size)
+static qbool FS_MapPackage_Accept(const char *name, int64_t size)
 {
 	const char *ext;
 
@@ -2918,7 +2241,7 @@ static qbool FS_MapPackage_Accept(const char *name, unsigned long size)
 	}
 	else if (FS_MapPackage_HasExtension(ext, map_package_model_exts)) {
 		if (!Q_has_prefix(name, strcmp(ext, "bsp") ? "progs/" : "maps/") ||
-			FS_FLocateFile(name, FSLFRT_IFFOUND, NULL)) {
+			FS_FLocateFile(name, NULL)) {
 			return false;
 		}
 	}
@@ -2970,7 +2293,7 @@ static void FS_MapPackage_Open(const char *bspname)
 	}
 
 	end = vf->seekingisabadplan ? -1 : Mod_BSPX_FindDataEnd(vf);
-	if (end < 0 || VFS_GETLEN(vf) - (unsigned long)end <= ZIP_END_RECORD_SIZE) {
+	if (end < 0 || VFS_GETLEN(vf) <= (int64_t)end + ZIP_END_RECORD_SIZE) {
 		VFS_CLOSE(vf);
 		return;
 	}
@@ -2990,7 +2313,7 @@ static void FS_MapPackage_Open(const char *bspname)
 	search->funcs = &zipfilefuncs;
 	search->handle = handle;
 	search->copyprotected = true;
-	search->istemporary = true;
+	search->mount = ++fs_mounts;
 
 	map_package = search;
 	strlcpy(map_package_bsp, bspname, sizeof(map_package_bsp));
@@ -3028,185 +2351,6 @@ qbool FS_MapPackage_Unmount(void)
 }
 #endif // !SERVERONLY
 
-#ifdef WITH_ZIP
-typedef struct {
-	unsigned char ident1;
-	unsigned char ident2;
-	unsigned char cm;
-	unsigned char flags;
-	unsigned int mtime;
-	unsigned char xflags;
-	unsigned char os;
-} gzheader_t;
-#define sizeofgzheader_t 10
-
-#define	GZ_FTEXT	1
-#define	GZ_FHCRC	2
-#define GZ_FEXTRA	4
-#define GZ_FNAME	8
-#define GZ_FCOMMENT	16
-#define GZ_RESERVED (32|64|128)
-
-#include <zlib.h>
-
-vfsfile_t *FS_DecompressGZip(vfsfile_t *infile, gzheader_t *header)
-{
-	char inchar;
-	unsigned short inshort;
-	vfsfile_t *temp;
-	vfserrno_t err;
-
-	if (header->flags & GZ_RESERVED)
-	{	//reserved bits should be 0
-		//this is probably static, so it's not a gz. doh.
-		VFS_SEEK(infile, 0, SEEK_SET);
-		return infile;
-	}
-
-	if (header->flags & GZ_FEXTRA)
-	{
-		VFS_READ(infile, &inshort, sizeof(inshort), &err);
-		inshort = LittleShort(inshort);
-		VFS_SEEK(infile, VFS_TELL(infile) + inshort, SEEK_SET);
-	}
-
-	if (header->flags & GZ_FNAME)
-	{
-		Com_Printf("gzipped file name: ");
-		do {
-			if (VFS_READ(infile, &inchar, sizeof(inchar), &err) != 1)
-				break;
-			Com_Printf("%c", inchar);
-		} while(inchar);
-		Com_Printf("\n");
-	}
-
-	if (header->flags & GZ_FCOMMENT)
-	{
-		Com_Printf("gzipped file comment: ");
-		do {
-			if (VFS_READ(infile, &inchar, sizeof(inchar), &err) != 1)
-				break;
-			Com_Printf("%c", inchar);
-		} while(inchar);
-		Com_Printf("\n");
-	}
-
-	if (header->flags & GZ_FHCRC)
-	{
-		VFS_READ(infile, &inshort, sizeof(inshort), &err);
-	}
-
-
-
-	temp = FS_OpenTemp();
-	if (!temp)
-	{
-		VFS_SEEK(infile, 0, SEEK_SET);	//doh
-		return infile;
-	}
-
-
-	{
-		Bytef inbuffer[16384];
-		Bytef outbuffer[16384];
-		int ret;
-
-		z_stream strm = {
-			inbuffer,
-			0,
-			0,
-
-			outbuffer,
-			sizeof(outbuffer),
-			0,
-
-			NULL,
-			NULL,
-
-			NULL,
-			NULL,
-			NULL,
-
-			Z_UNKNOWN,
-			0,
-			0
-		};
-
-		strm.avail_in = VFS_READ(infile, inbuffer, sizeof(inbuffer), &err);
-		strm.next_in = inbuffer;
-
-		inflateInit2(&strm, -MAX_WBITS);
-
-		while ((ret=inflate(&strm, Z_SYNC_FLUSH)) != Z_STREAM_END)
-		{
-			if (strm.avail_in == 0 || strm.avail_out == 0)
-			{
-				if (strm.avail_in == 0)
-				{
-					strm.avail_in = VFS_READ(infile, inbuffer, sizeof(inbuffer), &err);
-					strm.next_in = inbuffer;
-				}
-
-				if (strm.avail_out == 0)
-				{
-					strm.next_out = outbuffer;
-					VFS_WRITE(temp, outbuffer, strm.total_out);
-					strm.total_out = 0;
-					strm.avail_out = sizeof(outbuffer);
-				}
-				continue;
-			}
-
-			//doh, it terminated for no reason
-			inflateEnd(&strm);
-			if (ret != Z_STREAM_END)
-			{
-				Com_Printf("Couldn't decompress gz file\n");
-				VFS_CLOSE(temp);
-				VFS_CLOSE(infile);
-				return NULL;
-			}
-		}
-		//we got to the end
-		VFS_WRITE(temp, outbuffer, strm.total_out);
-
-		inflateEnd(&strm);
-
-		VFS_SEEK(temp, 0, SEEK_SET);
-	}
-	VFS_CLOSE(infile);
-
-	return temp;
-}
-#endif
-
-vfsfile_t *VFS_Filter(const char *filename, vfsfile_t *handle)
-{
-#ifdef WITH_ZIP
-	vfserrno_t err;
-	char *ext;
-
-	if (!handle || handle->WriteBytes || handle->seekingisabadplan)	//only on readonly files
-		return handle;
-
-	ext = COM_FileExtension(filename);
-	if (!strcasecmp(ext, "gz"))
-	{
-		gzheader_t gzh;
-		if (VFS_READ(handle, &gzh, sizeofgzheader_t, &err) == sizeofgzheader_t)
-		{
-			if (gzh.ident1 == 0x1f && gzh.ident2 == 0x8b && gzh.cm == 8)
-			{	//it'll do
-				return FS_DecompressGZip(handle, &gzh);
-			}
-		}
-		VFS_SEEK(handle, 0, SEEK_SET);
-	}
-#endif
-	return handle;
-}
-
 static void FS_CreatePathRelative(const char *pname, int relativeto)
 {
 	char fullname[MAX_OSPATH];
@@ -3225,18 +2369,6 @@ static void FS_CreatePathRelative(const char *pname, int relativeto)
 		break;
 #endif
 
-/*	case FS_SKINS:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/qw/skins/%s", com_homedir, pname);
-		else
-			snprintf(fullname, sizeof(fullname), "%sqw/skins/%s", com_basedir, pname);
-		break;
-	case FS_CONFIGONLY:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/fte/%s", com_homedir, pname);
-		else
-			snprintf(fullname, sizeof(fullname), "%sfte/%s", com_basedir, pname);
-		break;*/
 	default:
 		Sys_Error("FS_CreatePathRelative: Bad relative path (%i)", relativeto);
 		break;
@@ -3253,7 +2385,7 @@ typedef struct {
 	char *parentdesc;
 } wildpaks_t;
 
-static int FS_AddWildDataFiles (char *descriptor, int size, void *vparam)
+static int FS_AddWildDataFiles (char *descriptor, int64_t size, void *vparam)
 {
 	wildpaks_t *param = vparam;
 	vfsfile_t *vfs;
@@ -3287,7 +2419,7 @@ static int FS_AddWildDataFiles (char *descriptor, int size, void *vparam)
 	}
 
 	snprintf (pakfile, sizeof (pakfile), "%s%s/", param->parentdesc, descriptor);
-	FS_AddPathHandle(pakfile, funcs, pak, true, false, FS_LOAD_FILE_ALL);
+	FS_AddPathHandle(pakfile, funcs, pak, true, FS_LOAD_FILE_ALL);
 
 	return true;
 }
@@ -3364,14 +2496,7 @@ static void FS_AddGameSearchPath(const char *dir, FS_Load_File_Types loadstuff)
 	FS_MountDirectory(dir, loadstuff);
 }
 
-/*
-================
-FS_ReloadPackFiles
-================
-
-Called when the client has downloaded a new pak/pk3 file
-*/
-void FS_ReloadPackFilesFlags(FS_Load_File_Types reloadflags)
+static void FS_ReloadPackFilesFlags(FS_Load_File_Types reloadflags)
 {
 	searchpath_t	*oldpaths;
 	searchpath_t	*oldbase;
@@ -3457,16 +2582,6 @@ void FS_ReloadPackFilesFlags(FS_Load_File_Types reloadflags)
 #endif
 }
 
-void FS_UnloadPackFiles(void)
-{
-	FS_ReloadPackFilesFlags(FS_LOAD_NONE);
-}
-
-void FS_ReloadPackFiles(void)
-{
-	FS_ReloadPackFilesFlags(FS_LOAD_FILE_ALL);
-}
-
 void FS_ReloadPackFiles_f(void)
 {
 	if (Cmd_Argc() > 2) {
@@ -3523,7 +2638,7 @@ static const char *FS_SearchRelativePath(const char *path, const char *root)
 
 // The game index drops shadowed copies. Visit each archive once per command
 // rather than performing a linear scan for each matching file.
-static int FS_SearchArchiveFile(char *name, int size, void *data)
+static int FS_SearchArchiveFile(char *name, int64_t size, void *data)
 {
 	fs_search_source_t *source = data;
 
@@ -3611,7 +2726,6 @@ static void FS_PrintSearchHeader(const char *name, qbool first)
 static qbool FS_PrintSearchMatch(const char *name, const fs_search_t *search, qbool first)
 {
 	const fs_bucket_t *entry = NULL;
-	qbool use_cache = true;
 	const char *lookup = name;
 	char *normalized = NULL;
 	fs_override_dirs_t overrides;
@@ -3627,10 +2741,11 @@ static qbool FS_PrintSearchMatch(const char *name, const fs_search_t *search, qb
 	// with the same separators as FS_OpenVFS. A pack can contain backslashes.
 	normalized = FS_CopyPathWithForwardSlashes(name);
 	if (FS_SearchUsesOverride(normalized ? normalized : name) && !FS_UnsafeFilename(name)) {
+		qbool use_override_cache = true;
 		unsigned int mask;
 
 		lookup = normalized ? normalized : name;
-		mask = FS_OverrideMask(lookup, &use_cache, &entry);
+		mask = FS_OverrideMask(lookup, &use_override_cache, &entry);
 		FS_OverrideDirectories(mask, &overrides);
 		for (i = 0; i < overrides.count; ++i) {
 			const char *dir = overrides.dirs[i];
@@ -3650,7 +2765,7 @@ static qbool FS_PrintSearchMatch(const char *name, const fs_search_t *search, qb
 	if (!selected) {
 		flocation_t loc;
 
-		if (FS_LocateFile(lookup, FSLFRT_LENGTH, &loc, use_cache, true, entry) < 0) {
+		if (!FS_LocateFile(lookup, &loc, true, true, entry)) {
 			Q_free(normalized);
 			return false;
 		}
@@ -3766,87 +2881,13 @@ void FS_ListFiles_f(void)
 	Q_free(normalized_query);
 }
 
-void FS_EnumerateFiles (char *match, int (*func)(char *, int, void *), void *parm)
+void FS_EnumerateFiles (char *match, sys_enum_cb_t func, void *parm)
 {
 	searchpath_t *search;
 	for (search = fs_searchpaths; search ; search = search->next)
 		if (!search->funcs->EnumerateFiles (search->handle, match, func, parm)) // is the element a pak file?
 			break;
 }
-
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
-// DEBUG FUNCTION
-// ===============
-// FS_DiffFile_f
-// ===============
-// Premitive compare of two files
-// This allows verifing of the VFS
-// just use at a quake conosle fs_diff <file1> <file2>
-// where file1 is a OS based file & file2 is a file
-// placed in a zip, gzip, pak, pk3 etc
-static void FS_DiffFile_f(void)
-{
-	char buf1[CHUNK], buf2[CHUNK];
-	char *filename1, *filename2;
-	vfsfile_t *file1, *file2;
-	vfserrno_t err1, err2;
-	int differences = 0;
-	int bytes_read1, bytes_read2, bytes_total = 0;
-
-	if (Cmd_Argc() != 3) {
-		Com_Printf("Usage: %s filename1 filename2\n", Cmd_Argv(0));
-		return;
-	}
-
-	filename1 = Cmd_Argv(1);
-	filename2 = Cmd_Argv(2);
-
-	file1 = FS_OpenVFS(filename1, "rb", FS_NONE_OS);
-	if (file1 == NULL) {
-		Com_Printf("Unable to open %s\n", filename1);
-		return;
-	}
-	file2 = FS_OpenVFS(filename2, "rb", FS_NONE_OS);
-	if (file2 == NULL) {
-		Com_Printf("Unable to open %s\n", filename2);
-		return;
-	}
-
-	do {
-		int i;
-		bytes_read1 = VFS_READ(file1, buf1, sizeof(buf1), &err1);
-		bytes_read2 = VFS_READ(file2, buf2, sizeof(buf2), &err2);
-
-		if (bytes_read1 != bytes_read2) {
-			Com_Printf("%s: Filesizes seem different, assuming files differ\n", Cmd_Argv(0));
-			differences = 1;
-			goto end;
-		}
-
-		/* Check the bytes read */
-		for (i = 0; i < bytes_read1; i++, bytes_total++) {
-			if (buf1[i] != buf2[i]) {
-				differences = 1;
-				goto end;
-			}
-		}
-	} while (err1 != VFSERR_EOF && err2 != VFSERR_EOF);
-
-	if (err1 != err2) {
-		differences = 1;
-	}
-
-end:
-	if (!differences) {
-		Com_Printf("%s & %s match\n", filename1, filename2);
-	} else {
-		Com_Printf("%s & %s differ on byte %d\n", filename1, filename2, bytes_total);
-	}
-	VFS_CLOSE(file1);
-	VFS_CLOSE(file2);
-}
-
-#endif
 
 #ifdef SERVERONLY
 /*

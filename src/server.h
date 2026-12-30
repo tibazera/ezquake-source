@@ -280,10 +280,6 @@ typedef struct
 #define LOGIN_FLAG_LENGTH            8
 #define LOGIN_MIN_RETRY_TIME         5    // 1 login attempt per x seconds
 
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-#define MAX_WEAPONSWITCH_OPTIONS    10
-#endif
-
 // Serverinfo keys still to send, from pos to len of the size bytes at data. An entry is the
 // length of the value the receiver holds for the key, an int, then the key and a zero.
 typedef struct serverinfo_keys_s {
@@ -504,20 +500,6 @@ typedef struct client_s
 	float           lastteleport_teleportyaw; // new yaw angle, post-teleport
 #endif
 
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	// server-side weapons extension
-	int             weaponswitch_sequence_set; // need to remember what packet current choices were sent in for forgetorder
-	qbool           weaponswitch_pending;
-	int             weaponswitch_hide;         // 0=none, 1=hide axe, 2=hide SG
-	qbool           weaponswitch_hide_on_death;// switch back to 2 1 when dying
-	qbool           weaponswitch_wasfiring;    // fire pressed on previous frame (will only hide if so)
-
-	qbool           weaponswitch_enabled;      // allow user to disable while connected
-	int             weaponswitch_mode;         // user preference
-	qbool           weaponswitch_forgetorder;  // if set, decide best weapon immediately and don't rank on fire
-	byte            weaponswitch_priority[MAX_WEAPONSWITCH_OPTIONS];
-#endif
-
 	qbool           mvd_write_usercmds;
 
 	// Safestrafe enforcement state
@@ -630,7 +612,7 @@ typedef struct mvddest_s
 	int cachesize; // allocated cache bytes
 	int maxcachesize; // allowed queued bytes
 
-	unsigned int totalsize;
+	int64_t totalsize;
 
 // { used by QTV
 	qbool			reverse;
@@ -849,8 +831,14 @@ typedef struct
 #define	MULTICAST_PHS_R			4
 #define	MULTICAST_PVS_R			5
 
-#define MULTICAST_KTX1_EXT      6  // Only send to those using ktx1 protocol extension (todo)
-#define MULTICAST_MVD_HIDDEN    7  // Insert into MVD stream only, as dem_multiple(0)
+#define	MULTICAST_ONE			6	// Target and tracking spectators
+#define	MULTICAST_ONE_R			7	// Same, reliable
+// 8 is reserved for FTE MULTICAST_INIT.
+#define	MULTICAST_ONE_NOSPECS	9	// Target only, no MVD or QTV
+#define	MULTICAST_ONE_R_NOSPECS	10	// Same, reliable
+
+#define	MULTICAST_KTX1_EXT		16	// Only send to those using ktx1 protocol extension (todo)
+#define	MULTICAST_MVD_HIDDEN	17	// Insert into MVD stream only, as dem_multiple(0)
 
 #define MAX_LOCALINFOS			10000
 // maps in localinfo {
@@ -922,8 +910,11 @@ extern char			master_rcon_password[128];
 
 /* Map-latched entity capacity policy. */
 extern cvar_t sv_maxedicts;
+extern cvar_t sv_mod_extensions;
 int SV_MapEdictCapacity(qbool map_loaded);
 qbool SV_EntityCapacityRequiresRD(void);
+
+void SV_SetClientExtension(client_t *client, int protocol, const char *value);
 
 extern	double	realtime; // not bounded in any way, changed at start of every frame, never reset
 
@@ -1220,9 +1211,13 @@ int DemoWriteDest (void *data, int len, mvddest_t *d);
 
 extern demo_t	demo; // server demo struct
 
+int64_t SV_SizeLimit(const cvar_t *var);
+void SV_SizeLimitOnChange(cvar_t *var, char *value, qbool *cancel);
+
 extern cvar_t	sv_demoUseCache;
 extern cvar_t	sv_demoCacheSize;
 extern cvar_t	sv_demoMaxDirSize;
+#define MAX_DEMO_CLEAR_OLD 100
 extern cvar_t	sv_demoClearOld;
 extern cvar_t	sv_demoDir;
 extern cvar_t	sv_demoDirAlt;
@@ -1346,24 +1341,5 @@ extern qbool server_cfg_done;
 double SV_ClientConnectedTime(client_t* client);    // real-world time passed
 double SV_ClientGameTime(client_t* client);         // affected by pause
 void SV_SetClientConnectionTime(client_t* client);
-
-#ifndef EZQUAKE_CMDLINE_PARAMS_H
-// MVDSV looks up command-line parameters by name.
-#define SV_CommandLineEnableCheats() (COM_CheckParm("-cheats"))
-#define SV_CommandLineEnableLocalCommand() (COM_CheckParm("-enablelocalcommand"))
-#define SV_CommandLineDemoCacheArgument() (COM_CheckParm("-democache"))
-#define SV_CommandLineProgTypeArgument() (COM_CheckParm("-progtype"))
-#define SV_CommandLineUseMinimumMemory() (COM_CheckParm("-minmemory"))
-#define SV_CommandLineHeapSizeMemoryKB() (COM_CheckParm("-heapsize"))
-#define SV_CommandLineHeapSizeMemoryMB() (COM_CheckParm("-mem"))
-#else
-#define SV_CommandLineEnableCheats() (COM_CheckParm(cmdline_param_server_enablecheats))
-#define SV_CommandLineEnableLocalCommand() (COM_CheckParm(cmdline_param_server_enablelocalcommand))
-#define SV_CommandLineDemoCacheArgument() (COM_CheckParm(cmdline_param_server_democache_kb))
-#define SV_CommandLineProgTypeArgument() (COM_CheckParm(cmdline_param_server_progtype))
-#define SV_CommandLineUseMinimumMemory() (COM_CheckParm(cmdline_param_host_memory_minimum))
-#define SV_CommandLineHeapSizeMemoryKB() (COM_CheckParm(cmdline_param_host_memory_kb))
-#define SV_CommandLineHeapSizeMemoryMB() (COM_CheckParm(cmdline_param_host_memory_mb))
-#endif
 
 #endif /* !__SERVER_H__ */

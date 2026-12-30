@@ -1243,12 +1243,6 @@
         }
       ]
     },
-    "cl_debug_weapon_view": {
-      "default": "0",
-      "desc": "Views the client-side weapon debugging messages, if stored in .mvd.",
-      "group-id": "0",
-      "type": "boolean"
-    },
     "cl_delay_input": {
       "default": "0",
       "desc": "Delays mouse input (look position and button presses) by the specified number of milliseconds.\nUseful for simulating input lag.",
@@ -2346,12 +2340,6 @@
       "default": "1",
       "desc": "If set, enable support for FTE's entity scale protocol extension.\nAllows the server to scale models.",
       "group-id": "21",
-      "type": "boolean"
-    },
-    "cl_pext_serversideweapon": {
-      "default": "0",
-      "desc": "When 1, requests the MVD PEXT1 server-side weapon selection extension during connect; if the server does not support it, weapon scripts fall back to client-side execution.",
-      "group-id": "0",
       "type": "boolean"
     },
     "cl_pext_warndemos": {
@@ -4268,22 +4256,22 @@
       "type": "string"
     },
     "demo_format": {
-      "default": "qwz",
-      "desc": "Specifies the demo file format used when recording demo with Match tools.",
+      "default": "qwd",
+      "desc": "Selects the format for client demos saved by easyrecord and match_auto_record.",
       "group-id": "7",
-      "remarks": "See qwdtools_dir, qizmo_dir, match_auto_record.",
+      "remarks": "The client records in QWD first. This setting does not affect playback. See qwdtools_dir, match_auto_record.",
       "type": "enum",
       "values": [
         {
-          "description": "MultiView Demo, usually contains less frames per second.",
+          "description": "Convert to a MultiView Demo using QWDTools. See qwdtools_dir.",
           "name": "mvd"
         },
         {
-          "description": "Original QuakeWorld demo format.",
+          "description": "Keep the original QuakeWorld demo without conversion.",
           "name": "qwd"
         },
         {
-          "description": "Qizmo compressed demo.",
+          "description": "Compress to QWZ using built-in libqwz. If the demo uses unsupported protocol extensions, the client keeps the QWD.",
           "name": "qwz"
         }
       ]
@@ -15731,12 +15719,6 @@
         }
       ]
     },
-    "qizmo_dir": {
-      "default": "qizmo",
-      "desc": "Change the default qizmo directory.",
-      "group-id": "7",
-      "type": "string"
-    },
     "qport": {
       "default": "0",
       "desc": "Local port the client uses to connect to servers.",
@@ -20895,8 +20877,10 @@
       "type": "string"
     },
     "sv_demoClearOld": {
+      "desc": "Number of oldest files to select per cleanup batch when the demo directory exceeds sv_demoMaxDirSize.",
       "group-id": "43",
-      "type": ""
+      "remarks": "The default is 5 on a dedicated server and 0 on the built-in server. Zero disables cleanup. Values are capped at 100 and doubled when sv_demotxt is enabled. With dedicated server defaults, cleanup can remove up to 10 files per batch and 100 per recording attempt. Cleanup stops once the directory fits the quota. If it still exceeds the quota after 10 batches or 1000 files, recording is refused. Warning! Cleanup deletes the oldest files regardless of type, including client demos. Use a separate directory for server recordings.",
+      "type": "integer"
     },
     "sv_demoDir": {
       "desc": "Directory for completed server demos.",
@@ -20913,8 +20897,10 @@
       "type": ""
     },
     "sv_demoMaxDirSize": {
+      "desc": "Demo directory quota in KiB, checked before each recording.",
       "group-id": "43",
-      "type": ""
+      "remarks": "The default is 524288 KiB (512 MiB). Zero disables the quota. If the directory exceeds the quota, sv_demoClearOld controls automatic cleanup.",
+      "type": "integer"
     },
     "sv_demoMaxSize": {
       "group-id": "43",

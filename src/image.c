@@ -525,8 +525,13 @@ void Image_MipReduce (const byte *in, byte *out, int *width, int *height, int bp
 #define WITH_APNG
 #endif
 
+typedef struct {
+	vfsfile_t *file;
+	qbool failed;
+} png_output_t;
+
 #ifdef WITH_APNG
-static vfsfile_t* apng_fp;
+static png_output_t apng_output;
 static png_structp apng_ptr;
 static png_infop apng_info_ptr;
 static int apng_framenumber;
@@ -535,17 +540,18 @@ static int apng_compression;
 
 static void PNG_IO_user_read_data(png_structp png_ptr, png_bytep data, png_size_t length) {
 	vfsfile_t *v = (vfsfile_t *) png_get_io_ptr(png_ptr);
-	vfserrno_t err;
 
-	if (VFS_READ(v, data, (int)length, &err) != (int)length) {
+	if (!VFS_ReadExact(v, data, length)) {
 		png_error(png_ptr, "read error");
 	}
 }
 
 static void PNG_IO_user_write_data(png_structp png_ptr, png_bytep data, png_size_t length) {
-	vfsfile_t *v = (vfsfile_t *) png_get_io_ptr(png_ptr);
+	png_output_t *output = png_get_io_ptr(png_ptr);
 
-	VFS_WRITE(v, data, (int)length);
+	if (!output->failed && !VFS_WriteExact(output->file, data, length)) {
+		output->failed = true;
+	}
 }
 
 #ifdef WITH_APNG
@@ -554,11 +560,6 @@ static size_t apng_data_limit = 0;
 static size_t apng_data_length = 0;
 
 static void PNG_IO_user_write_data_apng_discard(png_structp png_ptr, png_bytep data, png_size_t length)
-{
-	// do nothing
-}
-
-static void PNG_IO_user_flush_data_apng_discard(png_structp png_ptr)
 {
 	// do nothing
 }
@@ -590,8 +591,8 @@ static void PNG_IO_user_write_data_apng(png_structp png_ptr, png_bytep data, png
 
 static void PNG_IO_user_flush_data(png_structp png_ptr)
 {
-	vfsfile_t *v = (vfsfile_t *) png_get_io_ptr(png_ptr);
-	VFS_FLUSH(v);
+	// A NULL callback lets libpng treat the VFS handle as a FILE *.
+	(void)png_ptr;
 }
 
 #define PNG_HEADER_LENGTH	8
@@ -780,6 +781,8 @@ png_data *Image_LoadPNGData(vfsfile_t *fin, const char *filename, int matchwidth
 			png_set_strip_16(png_ptr);
 		}
 
+		png_set_interlace_handling(png_ptr);
+
 		// Update the pnginfo structure with our transformation changes.
 		png_read_update_info(png_ptr, pnginfo);
 	}
@@ -892,39 +895,31 @@ int Image_WritePNG(char *filename, int compression, byte *pixels, size_t width, 
 {
 	char name[MAX_PATH];
 	int i, bpp = 3, pngformat;
-	vfsfile_t *fp;
+	png_output_t output = { 0 };
 
 	png_structp png_ptr;
 	png_infop info_ptr;
 	png_byte **rowpointers;
 	snprintf (name, sizeof(name), "%s", filename);
 
-	if (!(fp = FS_OpenVFS(name, "wb", FS_NONE_OS))) {
+	if (!(output.file = FS_OpenVFS(name, "wb", FS_NONE_OS))) {
 		FS_CreatePath (name);
-		if (!(fp = FS_OpenVFS(name, "wb", FS_NONE_OS)))
+		if (!(output.file = FS_OpenVFS(name, "wb", FS_NONE_OS)))
 			return false;
 	}
 
 	if (!(png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL))) {
-		VFS_CLOSE(fp);
+		VFS_CLOSE(output.file);
 		return false;
 	}
 
 	if (!(info_ptr = png_create_info_struct(png_ptr))) {
 		png_destroy_write_struct(&png_ptr, (png_infopp) NULL);
-		VFS_CLOSE(fp);
+		VFS_CLOSE(output.file);
 		return false;
 	}
 
-#if 0
-	if (setjmp(png_ptr->jmpbuf)) {
-		png_destroy_write_struct(&png_ptr, &info_ptr);
-		VFS_CLOSE(fp);
-		return false;
-	}
-#endif
-
-    png_set_write_fn(png_ptr, fp, PNG_IO_user_write_data, PNG_IO_user_flush_data);
+	png_set_write_fn(png_ptr, &output, PNG_IO_user_write_data, PNG_IO_user_flush_data);
 	png_set_compression_level(png_ptr, bound(Z_NO_COMPRESSION, compression, Z_BEST_COMPRESSION));
 
 	pngformat = (bpp == 4) ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB;
@@ -941,8 +936,7 @@ int Image_WritePNG(char *filename, int compression, byte *pixels, size_t width, 
 	png_write_end(png_ptr, info_ptr);
 	Q_free(rowpointers);
 	png_destroy_write_struct(&png_ptr, &info_ptr);
-	VFS_CLOSE(fp);
-	return true;
+	return VFS_CLOSE(output.file) && !output.failed;
 }
 
 #ifdef WITH_APNG
@@ -955,27 +949,28 @@ qbool Image_OpenAPNG(char* filename, int compression, int width, int height, int
 
 	width = abs(width);
 
-	if (!(apng_fp = FS_OpenVFS(name, "wb", FS_NONE_OS))) {
+	apng_output.failed = false;
+	if (!(apng_output.file = FS_OpenVFS(name, "wb", FS_NONE_OS))) {
 		FS_CreatePath(name);
-		if (!(apng_fp = FS_OpenVFS(name, "wb", FS_NONE_OS))) {
+		if (!(apng_output.file = FS_OpenVFS(name, "wb", FS_NONE_OS))) {
 			return false;
 		}
 	}
 
 	if (!(apng_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL))) {
-		VFS_CLOSE(apng_fp);
-		apng_fp = NULL;
+		VFS_CLOSE(apng_output.file);
+		apng_output.file = NULL;
 		return false;
 	}
 
 	if (!(apng_info_ptr = png_create_info_struct(apng_ptr))) {
 		png_destroy_write_struct(&apng_ptr, (png_infopp)NULL);
-		VFS_CLOSE(apng_fp);
-		apng_fp = NULL;
+		VFS_CLOSE(apng_output.file);
+		apng_output.file = NULL;
 		return false;
 	}
 
-	png_set_write_fn(apng_ptr, apng_fp, PNG_IO_user_write_data, PNG_IO_user_flush_data);
+	png_set_write_fn(apng_ptr, &apng_output, PNG_IO_user_write_data, PNG_IO_user_flush_data);
 	png_set_compression_level(apng_ptr, bound(Z_NO_COMPRESSION, compression, Z_BEST_COMPRESSION));
 	pngformat = (bpp == 4) ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB;
 	png_set_IHDR(apng_ptr, apng_info_ptr, width, height, 8, pngformat, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
@@ -990,14 +985,22 @@ qbool Image_OpenAPNG(char* filename, int compression, int width, int height, int
 	}
 
 	apng_framenumber = 0;
+	if (apng_output.failed) {
+		Image_CloseAPNG();
+		return false;
+	}
 	apng_compression = compression;
 	return true;
 }
 
 qbool Image_WriteAPNGFrame(byte* pixels, size_t width, size_t height, int fps)
 {
-	png_byte **rowpointers = (png_byte **)Q_malloc(height * sizeof(*rowpointers));
+	png_byte **rowpointers;
 	int i, bpp = 3;
+
+	if (!apng_output.file || apng_output.failed) {
+		return false;
+	}
 
 	// Write fcTL chunk
 	{
@@ -1026,9 +1029,13 @@ qbool Image_WriteAPNGFrame(byte* pixels, size_t width, size_t height, int fps)
 
 		png_write_chunk(apng_ptr, header, (png_const_bytep)&fcTL_chunk, 26);
 
+		if (apng_output.failed) {
+			return false;
+		}
 		++apng_framenumber;
 	}
 
+	rowpointers = Q_malloc(height * sizeof(*rowpointers));
 	for (i = 0; i < height; i++) {
 		rowpointers[i] = pixels + (height - i - 1) * width * bpp;
 	}
@@ -1042,7 +1049,7 @@ qbool Image_WriteAPNGFrame(byte* pixels, size_t width, size_t height, int fps)
 			fake_apng_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
 			fake_apng_info_ptr = png_create_info_struct(fake_apng_ptr);
 
-			png_set_write_fn(fake_apng_ptr, NULL, PNG_IO_user_write_data_apng_discard, PNG_IO_user_flush_data_apng_discard);
+			png_set_write_fn(fake_apng_ptr, NULL, PNG_IO_user_write_data_apng_discard, PNG_IO_user_flush_data);
 			png_set_compression_level(fake_apng_ptr, bound(Z_NO_COMPRESSION, apng_compression, Z_BEST_COMPRESSION));
 			png_set_IHDR(fake_apng_ptr, fake_apng_info_ptr, (png_uint_32)width, (png_uint_32)height, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
 			png_write_info(fake_apng_ptr, fake_apng_info_ptr);
@@ -1063,30 +1070,39 @@ qbool Image_WriteAPNGFrame(byte* pixels, size_t width, size_t height, int fps)
 		byte IDAT[4] = { 'I', 'D', 'A', 'T' };
 
 		png_write_flush(apng_ptr);
-		png_set_write_fn(apng_ptr, apng_fp, PNG_IO_user_write_data_apng, PNG_IO_user_flush_data);
+		png_set_write_fn(apng_ptr, NULL, PNG_IO_user_write_data_apng, PNG_IO_user_flush_data);
 		apng_data_length = 0;
 		png_write_image(apng_ptr, rowpointers);
 		png_write_flush(apng_ptr);
-		png_set_write_fn(apng_ptr, apng_fp, PNG_IO_user_write_data, PNG_IO_user_flush_data);
+		png_set_write_fn(apng_ptr, &apng_output, PNG_IO_user_write_data, PNG_IO_user_flush_data);
 
 		// Skip first four bytes, contains our sequence number
 		png_write_chunk(apng_ptr, IDAT, apng_data + 4, apng_data_length - 4);
 	}
 
+	Q_free(rowpointers);
 	apng_data_length = 0;
-	return true;
+	return !apng_output.failed;
 }
 
 qbool Image_CloseAPNG(void)
 {
-	png_write_end(apng_ptr, apng_info_ptr);
+	qbool ok;
+
+	if (!apng_output.file) {
+		return false;
+	}
+	// libpng requires an IDAT chunk before png_write_end.
+	if (apng_framenumber && !apng_output.failed) {
+		png_write_end(apng_ptr, apng_info_ptr);
+	}
 	png_destroy_write_struct(&apng_ptr, &apng_info_ptr);
-	VFS_CLOSE(apng_fp);
-	apng_fp = NULL;
+	ok = VFS_CLOSE(apng_output.file);
+	apng_output.file = NULL;
 	Q_free(apng_data);
 	apng_data_limit = apng_data_length = 0;
 
-	return true;
+	return ok && apng_framenumber && !apng_output.failed;
 }
 #endif // WITH_APNG
 #endif // WITH_PNG
@@ -1174,7 +1190,11 @@ byte *Image_LoadTGA(vfsfile_t *fin, const char *filename, int matchwidth, int ma
 
 	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
-	filesize = VFS_GETLEN(fin);
+	filesize = VFS_SingleReadSize(fin);
+	if (filesize < 19) {
+		VFS_CLOSE(fin);
+		return NULL;
+	}
 	fileBuffer = (byte *) Q_malloc(filesize);
 
 	if (VFS_READ(fin, fileBuffer, filesize, NULL) != filesize) {
@@ -1182,9 +1202,6 @@ byte *Image_LoadTGA(vfsfile_t *fin, const char *filename, int matchwidth, int ma
 		TGA_ERROR("Image_LoadTGA: %s could not be read\n");
 	}
 	VFS_CLOSE(fin);
-
-	if (filesize < 19)
-		TGA_ERROR(NULL);
 
 	header.idLength = fileBuffer[0];
 	header.colormapType = fileBuffer[1];
@@ -1346,6 +1363,11 @@ int Image_WriteTGA (char *filename, byte *pixels, size_t width, size_t height)
 	char name[MAX_PATH];
 	byte buffer[18] = { 0 };
 	vfsfile_t *outfile;
+	qbool ok;
+
+	if (!width || !height || width > UINT16_MAX || height > UINT16_MAX || width > PTRDIFF_MAX / 3 / height) {
+		return false;
+	}
 
 	buffer[2] = 2;          // uncompressed type
 	buffer[12] = width & 255;
@@ -1362,10 +1384,8 @@ int Image_WriteTGA (char *filename, byte *pixels, size_t width, size_t height)
 		}
 	}
 
-	VFS_WRITE(outfile, buffer, sizeof(buffer));
-	VFS_WRITE(outfile, pixels, (int)(width * height * 3));
-	VFS_CLOSE(outfile);
-	return true;
+	ok = VFS_WriteExact(outfile, buffer, sizeof(buffer)) && VFS_WriteExact(outfile, pixels, width * height * 3);
+	return VFS_CLOSE(outfile) && ok;
 }
 
 /*********************************** JPEG ************************************/
@@ -1387,8 +1407,6 @@ typedef my_destination_mgr *my_dest_ptr;
 
 #define JPEG_OUTPUT_BUF_SIZE  4096
 
-static qbool jpeg_in_error = false;
-
 static void JPEG_IO_init_destination(j_compress_ptr cinfo)
 {
 	my_dest_ptr dest = (my_dest_ptr) cinfo->dest;
@@ -1402,10 +1420,8 @@ static boolean JPEG_IO_empty_output_buffer (j_compress_ptr cinfo)
 {
 	my_dest_ptr dest = (my_dest_ptr) cinfo->dest;
 
-	if (VFS_WRITE(dest->outfile, dest->buffer, JPEG_OUTPUT_BUF_SIZE) != JPEG_OUTPUT_BUF_SIZE)
-	{
-		jpeg_in_error = true;
-		return (boolean)false;
+	if (!VFS_WriteExact(dest->outfile, dest->buffer, JPEG_OUTPUT_BUF_SIZE)) {
+		ERREXIT(cinfo, JERR_FILE_WRITE);
 	}
 	dest->pub.next_output_byte = dest->buffer;
 	dest->pub.free_in_buffer = JPEG_OUTPUT_BUF_SIZE;
@@ -1417,14 +1433,9 @@ static void JPEG_IO_term_destination (j_compress_ptr cinfo)
 	my_dest_ptr dest = (my_dest_ptr) cinfo->dest;
 	size_t datacount = JPEG_OUTPUT_BUF_SIZE - dest->pub.free_in_buffer;
 
-	if (datacount > 0) {
-		if (((size_t) VFS_WRITE(dest->outfile, dest->buffer, (int)datacount)) != datacount)
-		{
-			jpeg_in_error = true;
-			return;
-		}
+	if (!VFS_WriteExact(dest->outfile, dest->buffer, datacount)) {
+		ERREXIT(cinfo, JERR_FILE_WRITE);
 	}
-	VFS_FLUSH(dest->outfile);
 }
 
 static void JPEG_IO_set_dest (j_compress_ptr cinfo, vfsfile_t *outfile)
@@ -1454,51 +1465,55 @@ void jpeg_error_exit (j_common_ptr cinfo)
 	longjmp(((jpeg_error_mgr_wrapper *) cinfo->err)->setjmp_buffer, 1);
 }
 
-int Image_WriteJPEG(char *filename, int quality, byte *pixels, int width, int height) 
+// Keep the compressor in the caller so its state survives longjmp.
+static qbool JPEG_WriteImage(j_compress_ptr cinfo, vfsfile_t *outfile, int quality, byte *pixels, int width, int height)
+{
+	jpeg_error_mgr_wrapper jerr;
+
+	cinfo->err = jpeg_std_error(&jerr.pub);
+	jerr.pub.error_exit = jpeg_error_exit;
+	if (setjmp(jerr.setjmp_buffer)) {
+		jpeg_destroy_compress(cinfo);
+		return false;
+	}
+	jpeg_create_compress(cinfo);
+	JPEG_IO_set_dest(cinfo, outfile);
+
+	cinfo->image_width = abs(width);
+	cinfo->image_height = height;
+	cinfo->input_components = 3;
+	cinfo->in_color_space = JCS_RGB;
+	jpeg_set_defaults(cinfo);
+	jpeg_set_quality(cinfo, bound(0, quality, 100), (boolean)true);
+	jpeg_start_compress(cinfo, (boolean)true);
+
+	while (cinfo->next_scanline < cinfo->image_height) {
+		JSAMPROW row = pixels + (ptrdiff_t)cinfo->next_scanline * width * 3;
+		jpeg_write_scanlines(cinfo, &row, 1);
+	}
+
+	jpeg_finish_compress(cinfo);
+	jpeg_destroy_compress(cinfo);
+	return true;
+}
+
+int Image_WriteJPEG(char *filename, int quality, byte *pixels, int width, int height)
 {
 	char name[MAX_PATH];
 	vfsfile_t *outfile;
+	struct jpeg_compress_struct cinfo = { 0 };
+	qbool ok;
 
-	jpeg_error_mgr_wrapper jerr;
-	struct jpeg_compress_struct cinfo;
-	JSAMPROW row_pointer[1];
-
-	snprintf (name, sizeof(name), "%s", filename);  
+	snprintf(name, sizeof(name), "%s", filename);
 	if (!(outfile = FS_OpenVFS(name, "wb", FS_NONE_OS))) {
-		FS_CreatePath (name);
-		if (!(outfile = FS_OpenVFS(name, "wb", FS_NONE_OS)))
+		FS_CreatePath(name);
+		if (!(outfile = FS_OpenVFS(name, "wb", FS_NONE_OS))) {
 			return false;
-	}
-	cinfo.err = jpeg_std_error(&jerr.pub);
-	jerr.pub.error_exit = jpeg_error_exit;
-	if (setjmp(jerr.setjmp_buffer)) {
-		VFS_CLOSE(outfile);
-		return false;
-	}
-	jpeg_create_compress(&cinfo);
-
-	jpeg_in_error = false;
-	JPEG_IO_set_dest(&cinfo, outfile);
-
-	cinfo.image_width = abs(width); 	
-	cinfo.image_height = height;
-	cinfo.input_components = 3;
-	cinfo.in_color_space = JCS_RGB;
-	jpeg_set_defaults(&cinfo);
-	jpeg_set_quality (&cinfo, bound(0, quality, 100), (boolean)true);
-	jpeg_start_compress(&cinfo, (boolean)true);
-
-	while (cinfo.next_scanline < height) {
-	    *row_pointer = &pixels[(int)cinfo.next_scanline * width * 3];
-	    jpeg_write_scanlines(&cinfo, row_pointer, 1);
-		if (jpeg_in_error)
-			break;
+		}
 	}
 
-	jpeg_finish_compress(&cinfo);
-	VFS_CLOSE(outfile);
-	jpeg_destroy_compress(&cinfo);
-	return true;
+	ok = JPEG_WriteImage(&cinfo, outfile, quality, pixels, width, height);
+	return VFS_CLOSE(outfile) && ok;
 }
 
 
@@ -1665,8 +1680,12 @@ byte *Image_LoadJPEG(vfsfile_t *fin, const char *filename, int matchwidth, int m
 
 	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
-	filesize = VFS_GETLEN(fin);
+	filesize = VFS_SingleReadSize(fin);
 
+	if (filesize <= 0) {
+		VFS_CLOSE(fin);
+		return NULL;
+	}
 	infile = (byte *) Q_malloc(length = filesize);
 	if (VFS_READ(fin, infile, filesize, NULL) != filesize) 
 	{
@@ -1799,7 +1818,7 @@ byte *Image_LoadPCX (vfsfile_t *fin, const char *filename, int matchwidth, int m
 
 	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
-	filesize = VFS_GETLEN(fin);
+	filesize = VFS_SingleReadSize(fin);
 
 	// The header is read and byte-swapped in place
 	if (filesize < (int)offsetof(pcx_t, data)) {

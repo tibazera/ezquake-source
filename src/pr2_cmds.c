@@ -23,6 +23,7 @@
 #ifndef CLIENTONLY
 #ifdef USE_PR2
 
+#include <limits.h>
 #include <stddef.h>
 
 #include "qwsvdef.h"
@@ -358,8 +359,6 @@ void PF2_sprint(int entnum, int level, char *s, int flags)
 	client_t *client, *cl;
 	int i;
 
-	if (gamedata.APIversion < 15)
-		flags = 0;
 	if (entnum < 1 || entnum > MAX_CLIENTS)
 	{
 		Con_Printf("tried to sprint to a non-client %d (%s)\n", entnum, s);
@@ -698,8 +697,6 @@ void PF2_stuffcmd(int entnum, char *str, int flags)
 	client_t *cl, *spec;
 	int j;
 
-	if (gamedata.APIversion < 15)
-		flags = 0;
 	if( !str )
 		PR2_RunError("PF2_stuffcmd: NULL pointer");
 
@@ -1173,7 +1170,7 @@ MESSAGE WRITING
 
 
 #define	MSG_BROADCAST	0		// unreliable to all
-#define	MSG_ONE			1		// reliable to one (msg_entity)
+#define	MSG_ONE			1		// Deprecated: use MSG_MULTICAST for complete commands
 #define	MSG_ALL			2		// reliable to all
 #define	MSG_INIT		3		// write to the init string
 #define	MSG_MULTICAST	4		// for multicast()
@@ -1545,13 +1542,11 @@ void PF2_changelevel(char *s, char *entfile)
 	static int last_spawncount;
 	char expanded[MAX_QPATH];
 
-	if (gamedata.APIversion < 15)
-		entfile = "";
 	// check to make sure the level exists.
 	// this is work around for bellow check about two changelevels,
 	// which lock server in one map if we trying switch to map which does't exist
 	snprintf(expanded, MAX_QPATH, "maps/%s.bsp", s);
-	if (!FS_FLocateFile(expanded, FSLFRT_IFFOUND, NULL))
+	if (!FS_FLocateFile(expanded, NULL))
 	{
 		Sys_Printf ("Can't find %s\n", expanded);
 		return;
@@ -1742,6 +1737,23 @@ void PF2_multicast(float x, float y, float z, int to)
 {
 	vec3_t o;
 
+	// GAME_INIT has not returned the mod's API version or globals yet.
+	if (!gamedata.APIversion) {
+		SZ_Clear(&sv.multicast);
+#ifdef SV_HAS_CSQC
+		sv.multicast_csqc = false;
+#endif
+		return;
+	}
+
+	// PR2 API 16/17 only supported modes 0-5 and hidden data at 7.
+	if (gamedata.APIversion < 18 && sv.multicast.cursize) {
+		if (to == 7)
+			to = MULTICAST_MVD_HIDDEN;
+		else if (to < MULTICAST_ALL || to > MULTICAST_PVS_R)
+			SV_Error("SV_Multicast: bad to:%i", to);
+	}
+
 	o[0] = x;
 	o[1] = y;
 	o[2] = z;
@@ -1784,182 +1796,198 @@ void PF2_disable_updates(int entnum, float time1)
 
 #define MAX_PR2_FILES 8
 
-typedef struct
-{
-	char name[256];
-	vfsfile_t  *handle;
+typedef struct {
+	vfsfile_t *handle;
 	fsMode_t accessmode;
-}
-pr2_fopen_files_t;
+	qbool append_after_seek;
+} pr2_file_t;
 
-pr2_fopen_files_t pr2_fopen_files[MAX_PR2_FILES];
-int pr2_num_open_files = 0;
+static pr2_file_t pr2_files[MAX_PR2_FILES];
 
-char* cmodes[]={"rb","r","wb","w","ab","a"};
-int PF2_FS_OpenFile(char *name, fileHandle_t *handle, fsMode_t fmode)
+static pr2_file_t *PR2_File(fileHandle_t fnum)
 {
-	int i, ret = -1;
-
-	if(pr2_num_open_files >= MAX_PR2_FILES)
-	{
-		return -1;
+	if (fnum < 1 || fnum > MAX_PR2_FILES || !pr2_files[fnum - 1].handle) {
+		return NULL;
 	}
+	return &pr2_files[fnum - 1];
+}
+
+// QVM uses signed 32-bit words even on a 64-bit server.
+static int64_t PR2_MaxFilePosition(void)
+{
+	return sv_vm->type == VMI_NATIVE ? INTPTR_MAX : INT32_MAX;
+}
+
+static intptr_t PF2_FS_OpenFile(char *name, fileHandle_t *handle, fsMode_t fmode)
+{
+	char *mode;
+	int i;
+	int64_t result;
+	vfsfile_t *file;
 
 	*handle = 0;
-	for (i = 0; i < MAX_PR2_FILES; i++)
-		if (!pr2_fopen_files[i].handle)
-			break;
-	if (i == MAX_PR2_FILES)	//too many already open
-	{
+	if (FS_UnsafeFilename(name)) {
 		return -1;
 	}
 
-	if (FS_UnsafeFilename(name)) {
-		// someone tried to be clever.
-		return -1;
-	}
-	strlcpy(pr2_fopen_files[i].name, name, sizeof(pr2_fopen_files[i].name));
-	pr2_fopen_files[i].accessmode = fmode;
-	switch(fmode)
-	{
+	// Both sets of modes use byte offsets, including on Windows.
+	switch (fmode) {
 	case FS_READ_BIN:
 	case FS_READ_TXT:
-		pr2_fopen_files[i].handle = FS_OpenVFS(name, cmodes[fmode], FS_GAME);
-
-		if(!pr2_fopen_files[i].handle)
-		{
-			return -1;
-		}
-
-		Con_DPrintf( "PF2_FS_OpenFile %s\n", name );
-
-		ret = VFS_GETLEN(pr2_fopen_files[i].handle);
-
+		fmode = FS_READ_BIN;
+		mode = "rb";
 		break;
 	case FS_WRITE_BIN:
 	case FS_WRITE_TXT:
+		fmode = FS_WRITE_BIN;
+		mode = "wb";
+		break;
 	case FS_APPEND_BIN:
 	case FS_APPEND_TXT:
-		pr2_fopen_files[i].handle = FS_OpenVFS(name, cmodes[fmode], FS_GAME_OS);
-		if ( !pr2_fopen_files[i].handle )
-		{
-			return -1;
-		}
-		Con_DPrintf( "PF2_FS_OpenFile %s\n", name );
-		ret = VFS_TELL(pr2_fopen_files[i].handle);
-
+		fmode = FS_APPEND_BIN;
+		mode = "ab";
 		break;
 	default:
 		return -1;
 	}
 
-	*handle = i+1;
-	pr2_num_open_files++;
-	return ret;
+	for (i = 0; i < MAX_PR2_FILES; i++) {
+		if (!pr2_files[i].handle) {
+			break;
+		}
+	}
+	if (i == MAX_PR2_FILES) {
+		return -1;
+	}
+
+	file = FS_OpenVFS(name, mode, fmode == FS_READ_BIN ? FS_GAME : FS_GAME_OS);
+	if (!file) {
+		return -1;
+	}
+
+	// An append stream can start at zero even when writes go to the end.
+	if (fmode == FS_APPEND_BIN && VFS_SEEK(file, 0, SEEK_END)) {
+		VFS_CLOSE(file);
+		return -1;
+	}
+	result = fmode == FS_READ_BIN ? VFS_GETLEN(file) : VFS_TELL(file);
+	if (result < 0 || result > PR2_MaxFilePosition()) {
+		VFS_CLOSE(file);
+		return -1;
+	}
+
+	Con_DPrintf("PF2_FS_OpenFile %s\n", name);
+	pr2_files[i].accessmode = fmode;
+	pr2_files[i].handle = file;
+	pr2_files[i].append_after_seek = false;
+	*handle = i + 1;
+	return (intptr_t)result;
 }
 
-void PF2_FS_CloseFile(fileHandle_t fnum)
+static void PF2_FS_CloseFile(fileHandle_t fnum)
 {
-	fnum--;
-	if (fnum < 0 || fnum >= MAX_PR2_FILES)
-		return;	//out of range
-	if(!pr2_num_open_files)
-		return;
-	if(!(pr2_fopen_files[fnum].handle))
-		return;
+	pr2_file_t *file = PR2_File(fnum);
 
-	VFS_CLOSE(pr2_fopen_files[fnum].handle);
-
-	pr2_fopen_files[fnum].handle = NULL;
-	pr2_num_open_files--;
+	if (file) {
+		VFS_CLOSE(file->handle);
+		file->handle = NULL;
+	}
 }
 
-int seek_origin[]={SEEK_CUR,SEEK_END,SEEK_SET};
-
-intptr_t PF2_FS_SeekFile(fileHandle_t fnum, intptr_t offset, fsOrigin_t type)
+static int PF2_FS_SeekFile(fileHandle_t fnum, intptr_t offset, fsOrigin_t type)
 {
-	fnum--;
+	pr2_file_t *file = PR2_File(fnum);
+	int64_t base;
 
-	if (fnum < 0 || fnum >= MAX_PR2_FILES)
-		return 0;//out of range
+	if (!file) {
+		return -1;
+	}
 
-	if(!pr2_num_open_files)
-		return 0;
+	switch (type) {
+	case FS_SEEK_SET:
+		base = 0;
+		break;
+	case FS_SEEK_CUR:
+		base = VFS_TELL(file->handle);
+		break;
+	case FS_SEEK_END:
+		base = VFS_GETLEN(file->handle);
+		break;
+	default:
+		return -1;
+	}
 
-	if(!(pr2_fopen_files[fnum].handle))
-		return 0;
-	if(type < 0 || type >= sizeof(seek_origin) / sizeof(seek_origin[0]))
-		return 0;
-
-	return VFS_SEEK(pr2_fopen_files[fnum].handle, offset, seek_origin[type]);
+	// Check the destination before moving the stream or adding the offset.
+	if (base < 0 || offset < -base || offset > PR2_MaxFilePosition() - base) {
+		return -1;
+	}
+	if (VFS_SEEK(file->handle, base + offset, SEEK_SET)) {
+		return -1;
+	}
+	file->append_after_seek = file->accessmode == FS_APPEND_BIN;
+	return 0;
 }
 
-intptr_t PF2_FS_TellFile(fileHandle_t fnum)
+static intptr_t PF2_FS_TellFile(fileHandle_t fnum)
 {
-	fnum--;
+	pr2_file_t *file = PR2_File(fnum);
+	int64_t pos = file ? VFS_TELL(file->handle) : -1;
 
-	if (fnum < 0 || fnum >= MAX_PR2_FILES)
-		return 0;//out of range
-
-	if(!pr2_num_open_files)
-		return 0;
-
-	if(!(pr2_fopen_files[fnum].handle))
-		return 0;
-
-	return VFS_TELL(pr2_fopen_files[fnum].handle);
+	return pos < 0 || pos > PR2_MaxFilePosition() ? -1 : (intptr_t)pos;
 }
 
-intptr_t PF2_FS_WriteFile(char *dest, intptr_t quantity, fileHandle_t fnum)
+static int PF2_FS_WriteFile(const void *src, int quantity, fileHandle_t fnum)
 {
-	fnum--;
-	if (fnum < 0 || fnum >= MAX_PR2_FILES)
-		return 0;//out of range
+	pr2_file_t *file = PR2_File(fnum);
 
-	if(!pr2_num_open_files)
+	if (!file || file->accessmode == FS_READ_BIN) {
 		return 0;
+	}
+	if (PR2_MaxFilePosition() == INT32_MAX) {
+		// Reject an oversized append without moving the caller's position.
+		int64_t pos = file->append_after_seek ? VFS_GETLEN(file->handle) : VFS_TELL(file->handle);
 
-	if(!(pr2_fopen_files[fnum].handle))
-		return 0;
-
-	return VFS_WRITE(pr2_fopen_files[fnum].handle, dest, quantity);
+		if (pos < 0 || quantity > INT32_MAX - pos) {
+			return 0;
+		}
+	}
+	// A buffered append can otherwise report the seek position plus the
+	// bytes written until the buffer is flushed. Only resync after a seek.
+	if (file->append_after_seek) {
+		if (VFS_SEEK(file->handle, 0, SEEK_END)) {
+			return 0;
+		}
+		file->append_after_seek = false;
+	}
+	return VFS_WRITE(file->handle, src, quantity);
 }
 
-intptr_t PF2_FS_ReadFile(char *dest, intptr_t quantity, fileHandle_t fnum)
+static int PF2_FS_ReadFile(void *dest, int quantity, fileHandle_t fnum)
 {
-	fnum--;
-	if (fnum < 0 || fnum >= MAX_PR2_FILES)
-		return 0;//out of range
+	pr2_file_t *file = PR2_File(fnum);
 
-	if(!pr2_num_open_files)
+	if (!file || file->accessmode != FS_READ_BIN) {
 		return 0;
+	}
+	// The file may have grown since Open. Allow a short read at the limit.
+	if (PR2_MaxFilePosition() == INT32_MAX) {
+		int64_t pos = VFS_TELL(file->handle);
 
-	if(!(pr2_fopen_files[fnum].handle))
-		return 0;
-
-	return VFS_READ(pr2_fopen_files[fnum].handle, dest, quantity, NULL);
+		if (pos < 0 || pos >= INT32_MAX) {
+			return 0;
+		}
+		quantity = min(quantity, INT32_MAX - (int)pos);
+	}
+	return VFS_READ(file->handle, dest, quantity, NULL);
 }
 
-void PR2_FS_Restart(void)
+void PR2_FS_CloseAll(void)
 {
 	int i;
 
-	if(pr2_num_open_files)
-	{
-		for (i = 0; i < MAX_PR2_FILES; i++)
-		{
-			if(pr2_fopen_files[i].handle)
-			{
-				VFS_CLOSE(pr2_fopen_files[i].handle);
-				pr2_num_open_files--;
-				pr2_fopen_files[i].handle = NULL;
-			}
-		}
+	for (i = 1; i <= MAX_PR2_FILES; i++) {
+		PF2_FS_CloseFile(i);
 	}
-	if(pr2_num_open_files)
-		Sys_Error("PR2_fcloseall: pr2_num_open_files != 0");
-	pr2_num_open_files = 0;
-	memset(pr2_fopen_files,0,sizeof(pr2_fopen_files));
 }
 
 static int GetFileList_Compare (const void *p1, const void *p2)
@@ -1971,105 +1999,82 @@ static int GetFileList_Compare (const void *p1, const void *p2)
 #define FILELIST_WITH_PATH		(1<<1) // include path to file
 #define FILELIST_WITH_EXT		(1<<2) // include extension of file
 
-intptr_t PF2_FS_GetFileList(char *path, char *ext,
-			char *listbuff, intptr_t buffsize, intptr_t flags)
+static int PF2_FS_GetFileList(const char *path, const char *ext, char *out, size_t remaining, intptr_t flags)
 {
-//	extern	searchpath_t *com_searchpaths; // evil, because this must be used in fs.c only...
-	char	*gpath = NULL;
+	char *list[MAX_DIRFILES];
+	char *gpath = NULL;
+	char directory[MAX_OSPATH], fullpath[MAX_OSPATH];
+	size_t path_len;
+	int count = 0, written = 0;
+	int i;
 
-	char 	*list[MAX_DIRFILES];
-	const 	int	list_cnt = sizeof(list) / sizeof(list[0]);
+	*out = 0;
+	if (strstr(path, "..") || strstr(path, "::")) {
+		return 0;
+	}
 
-	dir_t	dir;
+	// Ignore trailing separators before checking whether the directory fits.
+	path_len = strlen(path);
+	while (path_len && IS_SLASH(path[path_len - 1])) {
+		path_len--;
+	}
+	if (path_len >= sizeof(directory)) {
+		return 0;
+	}
 
-//	searchpath_t *search;
-	char	netpath[MAX_OSPATH], *fullname;
+	while (count < MAX_DIRFILES && (gpath = FS_NextPath(gpath))) {
+		dir_t dir;
 
-	char	*dirptr;
-
-	int numfiles = 0;
-	int i, j;
-
-	if (gamedata.APIversion < 15)
-		flags = 0;
-
-	memset(list, 0, sizeof(list));
-
-	dirptr   = listbuff;
-	*dirptr  = 0;
-
-	if (strstr( path, ".." ) || strstr( path, "::" ))
-		return 0; // do not allow relative paths
-
-	// search through the path, one element at a time
-	for (i = 0, gpath = NULL; i < list_cnt && ( gpath = FS_NextPath( gpath ) ); )
-	{
-		// if FILELIST_GAMEDIR_ONLY set then search in gamedir only
-		if ((flags & FILELIST_GAMEDIR_ONLY) && strcmp(gpath, fs_gamedir))
+		if ((flags & FILELIST_GAMEDIR_ONLY) && strcmp(gpath, fs_gamedir)) {
 			continue;
+		}
+		if (!FS_FormatOSPath(directory, sizeof(directory), "%s%s%.*s", gpath, path_len ? "/" : "", (int)path_len, path)) {
+			continue;
+		}
 
-		snprintf (netpath, sizeof (netpath), "%s/%s", gpath, path);
+		dir = Sys_listdir_no_metadata(directory, ext);
+		for (i = 0; i < dir.numfiles && count < MAX_DIRFILES; i++) {
+			char *name = dir.files[i].name;
 
-		// reg exp search...
-		dir = Sys_listdir_no_metadata(netpath, ext);
-
-		for (j = 0; i < list_cnt && dir.files[j].name[0]; j++, i++)
-		{
-			if (flags & FILELIST_WITH_PATH)
-			{
-				// with path
-				snprintf (netpath, sizeof (netpath), "%s/%s", gpath, dir.files[j].name);
-				fullname = netpath;
-
-				// skip "./" prefix
-				if (!strncmp(fullname, "./", sizeof("./") - 1))
-					fullname += 2;
-			}
-			else
-			{
-				// just name
-				fullname = dir.files[j].name;
-			}
-
-			// skip file extension
 			if (!(flags & FILELIST_WITH_EXT)) {
-				COM_StripExtension(fullname, fullname, 0);
+				COM_StripExtension(name, name, 0);
 			}
-
-			list[i] = Q_strdup(fullname); // a bit below we will free it
+			if (!*name) {
+				continue;
+			}
+			if (flags & FILELIST_WITH_PATH) {
+				if (!FS_FormatOSPath(fullpath, sizeof(fullpath), "%s/%s", directory, name)) {
+					continue;
+				}
+				name = !strncmp(fullpath, "./", 2) ? fullpath + 2 : fullpath;
+			}
+			list[count++] = Q_strdup(name);
 		}
 	}
 
-	// sort it, this will help exclude duplicates a bit below
-	qsort (list, i, sizeof(list[0]), GetFileList_Compare);
+	// Multiple search paths can yield the same name. Only count it once
+	// when deciding how many complete, NUL-terminated names fit.
+	qsort(list, count, sizeof(list[0]), GetFileList_Compare);
+	for (i = 0; i < count; i++) {
+		size_t len;
 
-	// copy
-	for (i = 0; i < list_cnt && list[i]; i++)
-	{
-		size_t namelen = strlen(list[i]) + 1;
-
-		if(dirptr + namelen > listbuff + buffsize)
-			break;
-
-		if (!*list[i])
-			continue; // hrm, empty
-
-		// simple way to exclude duplicates, since we sorted it above!
-		if (i && !strcmp(list[i-1], list[i]))
+		if (i && !strcmp(list[i - 1], list[i])) {
 			continue;
-
-//		Con_Printf("%4d %s\n", i, list[i]);
-
-		strlcpy(dirptr, list[i], namelen);
-		dirptr += namelen;
-
-		numfiles++;
+		}
+		len = strlen(list[i]) + 1;
+		if (len > remaining) {
+			break;
+		}
+		memcpy(out, list[i], len);
+		out += len;
+		remaining -= len;
+		written++;
 	}
 
-	// free allocated mem
-	for (i = 0; i < list_cnt; i++)
+	for (i = 0; i < count; i++) {
 		Q_free(list[i]);
-	return numfiles;
+	}
+	return written;
 }
 
 #ifdef SV_HAS_CSQC
@@ -2534,8 +2539,6 @@ void PF2_SetBotUserInfo(int entnum, char *key, char *value, int flags)
 	int     i;
 	extern char *shortinfotbl[];
 
-	if (gamedata.APIversion < 15)
-		flags = 0;
 	if (strstr(key, "&c") || strstr(key, "&r") || strstr(value, "&c") || strstr(value, "&r"))
 		return;
 
@@ -2814,12 +2817,8 @@ intptr_t PR2_GameSystemCalls(intptr_t *args) {
 	case G_SETMODEL:
 		PF2_setmodel(VME(1), VMA(2));
 		return 0;
-	case G_BPRINT: {
-		int flags = args[3];
-		if (gamedata.APIversion < 15)
-			flags = 0;
-		SV_BroadcastPrintfEx(args[1], flags, "%s", VMA(2));
-	}
+	case G_BPRINT:
+		SV_BroadcastPrintfEx(args[1], args[3], "%s", VMA(2));
 		return 0;
 	case G_SPRINT:
 		PF2_sprint(args[1], args[2], VMA(3), args[4]);
@@ -2969,14 +2968,24 @@ intptr_t PR2_GameSystemCalls(intptr_t *args) {
 		PF2_TraceCapsule(VMV(1), VMV(4), args[7], VME(8), VMV(9), VMV(12));
 		return 0;
 	case G_FSOpenFile:
+		VM_CheckBounds(sv_vm, args[2], sizeof(fileHandle_t));
+		if (!VMA(2)) {
+			return -1;
+		}
 		return PF2_FS_OpenFile(VMA(1), (fileHandle_t *)VMA(2), (fsMode_t)args[3]);
 	case G_FSCloseFile:
 		PF2_FS_CloseFile((fileHandle_t)args[1]);
 		return 0;
 	case G_FSReadFile:
+		if (args[2] <= 0 || args[2] > INT_MAX) {
+			return 0;
+		}
 		VM_CheckBounds(sv_vm, args[1], args[2]);
 		return PF2_FS_ReadFile(VMA(1), args[2], (fileHandle_t)args[3]);
 	case G_FSWriteFile:
+		if (args[2] <= 0 || args[2] > INT_MAX) {
+			return 0;
+		}
 		VM_CheckBounds(sv_vm, args[1], args[2]);
 		return PF2_FS_WriteFile(VMA(1), args[2], (fileHandle_t)args[3]);
 	case G_FSSeekFile:
@@ -2984,8 +2993,11 @@ intptr_t PR2_GameSystemCalls(intptr_t *args) {
 	case G_FSTellFile:
 		return PF2_FS_TellFile((fileHandle_t)args[1]);
 	case G_FSGetFileList:
+		if (args[4] <= 0 || args[4] > INT_MAX || !VMA(3)) {
+			return 0;
+		}
 		VM_CheckBounds(sv_vm, args[3], args[4]);
-		return PF2_FS_GetFileList(VMA(1), VMA(2), VMA(3), args[4], args[5]);
+		return PF2_FS_GetFileList(VMA(1), VMA(2), VMA(3), (size_t)args[4], args[5]);
 	case G_CVAR_SET_FLOAT:
 		if (PR2_CvarWritable(VMA(1)))
 			Cvar_SetValueByName(VMA(1), VMF(2));

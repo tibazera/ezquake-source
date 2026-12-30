@@ -54,7 +54,7 @@ void PR2_Init(void)
 	Cvar_Register(&sv_forcenqprogs);
 #endif
 
-	p = SV_CommandLineProgTypeArgument();
+	p = COM_CheckParm(cmdline_param_server_progtype);
 
 	if (p && p < COM_Argc())
 	{
@@ -183,7 +183,7 @@ char *PR2_GetEntityString(string_t num)
 			return "";
 		if (sv_vm->pr2_references) {
 			const string_t *location = (const string_t *)PR2_EntityStringLocation(num, sizeof(string_t));
-			if (!location) {
+			if (!location || !*location) {
 				return "";
 			}
 			num = *location;
@@ -242,7 +242,7 @@ void PR2_LoadEnts(char *data)
 //===========================================================================
 void PR2_GameStartFrame(qbool isBotFrame)
 {
-	if (isBotFrame && (!sv_vm || sv_vm->type == VMI_NONE || gamedata.APIversion < 15)) {
+	if (isBotFrame && (!sv_vm || sv_vm->type == VMI_NONE)) {
 		return;
 	}
 
@@ -431,6 +431,8 @@ void PR2_UnLoadProgs(void)
 {
 	if (sv_vm)
 	{
+		// The next game may use QuakeC and never enter PR2_InitProg.
+		PR2_FS_CloseAll();
 		VM_Free( sv_vm );
 		sv_vm = NULL;
 	}
@@ -625,8 +627,6 @@ void LoadFields(void)
 	fields = (field_t*)PR2_GetString((intptr_t)gamedata.fields);
 }
 
-extern void PR2_FS_Restart(void);
-
 void PR2_InitProg(void)
 {
 	extern cvar_t sv_pr2references;
@@ -640,7 +640,8 @@ void PR2_InitProg(void)
 		return;
 	}
 
-	PR2_FS_Restart();
+	// Also start clean when recovering from an aborted game.
+	PR2_FS_CloseAll();
 
 	gamedata.APIversion = 0;
 	gamedata_ptr = (intptr_t) VM_Call(sv_vm, 2, GAME_INIT, (int)(sv.time * 1000), (int)time(NULL), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -658,10 +659,10 @@ void PR2_InitProg(void)
 		}
 	}
 
-	sv_vm->pr2_references = gamedata.APIversion >= 15 && (int)sv_pr2references.value;
+	sv_vm->pr2_references = (int)sv_pr2references.value != 0;
 #ifdef idx64
-	if (sv_vm->type == VMI_NATIVE && (!sv_vm->pr2_references || gamedata.APIversion < 15))
-		SV_Error("PR2_InitProg: Native prog must support sv_pr2references for 64bit mode (mod API version (%i should be 15+))", gamedata.APIversion);
+	if (sv_vm->type == VMI_NATIVE && !sv_vm->pr2_references)
+		SV_Error("PR2_InitProg: Native prog must support sv_pr2references for 64bit mode");
 #endif
 	pr_edict_size = gamedata.sizeofent;
 	Con_DPrintf("edict size %d\n", pr_edict_size);
@@ -670,13 +671,7 @@ void PR2_InitProg(void)
 	pr_globals = (float *)pr_global_struct;
 	LoadFields();
 
-	sv.max_edicts = MAX_EDICTS;
-	if (gamedata.APIversion >= 14) {
-		sv.max_edicts = min(sv.max_edicts, gamedata.maxentities);
-	}
-	else {
-		sv.max_edicts = min(sv.max_edicts, 512);
-	}
+	sv.max_edicts = min(MAX_EDICTS, gamedata.maxentities);
 }
 
 #endif /* USE_PR2 */

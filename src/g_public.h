@@ -30,9 +30,18 @@
 //
 // g_public.h -- game module information visible to server
 
-#define	GAME_API_VERSION	17
+#define	GAME_API_VERSION	18
 
 /*
+ * Changes in GAME_API_VERSION 18:
+ * - Set msg_entity, write a complete command to MSG_MULTICAST and call
+ *   multicast once. ONE (6) and ONE_R (7) include tracking spectators
+ *   and record the target's POV. ONE_NOSPECS (9) and ONE_R_NOSPECS (10)
+ *   only reach the target. The _R variants use reliable delivery.
+ * - MSG_ONE is deprecated. Separate writes can cross reliable blocks.
+ * - KTX1_EXT and MVD_HIDDEN move to 16 and 17. During GAME_INIT the
+ *   server discards multicast calls until the mod returns its API version.
+ *
  * Changes in GAME_API_VERSION 17:
  * - GAME_EDICT_CSQCSEND (200) and GAME_QCREQUEST exports for CSQC
  * - clientstat/pointerstat/setsendneeded extensions via G_Map_Extension
@@ -283,6 +292,15 @@ typedef struct
 	int         APIversion;
 	int         maxentities;
 } gameData_vm_t;
+
+// File positions are byte offsets in both binary and text modes. Open returns
+// the length for reads, zero for writes or the initial EOF for append. Open
+// and Tell return -1 for errors or positions outside a signed VM word
+// (intptr_t for Native, 32 bits for QVM). Failed opens clear the handle.
+// Seek returns 0 on success and -1 on failure. Read and Write accept at
+// most INT_MAX bytes per call and return the number of bytes transferred.
+// Treat Read results <= 0 as no data. At EOF, PAK entries can return -1
+// while regular files return 0.
 typedef int		fileHandle_t;
 
 typedef enum {

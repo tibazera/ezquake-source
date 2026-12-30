@@ -829,9 +829,6 @@ typedef struct {
 
 	// Weapon preferences
 	int         weapon_order[MAXWEAPONS];
-	int         weapon_order_clientside[MAXWEAPONS];
-	int         weapon_order_sequence_set;
-	qbool       weapon_order_use_clientside;
 
 	// When teamlock 1 is specified, lock in the selected team and don't change again
 	char        teamlock1_teamname[16];
@@ -1034,18 +1031,20 @@ void NQD_ReadPackets (void);
 void NQD_SetSpectatorFlags (void);
 
 // cl_demo.c
+#define MAX_PLAYDEMO_PATH (MAX_OSPATH - 4) // Leave room for alternate extensions.
 qbool CL_GetDemoMessage (void);
+void CL_WriteSetDemoMessage (void);
 void CL_WriteDemoCmd (usercmd_t *pcmd);
 void CL_WriteDemoMessage (sizebuf_t *msg);
 void CL_WriteDemoEntities (void);
 void CL_WriteServerdata (sizebuf_t *msg);
 void CL_StopPlayback (void);
 void CL_Stop_f (void);
-void CL_CheckQizmoCompletion(void);
+void CL_CheckQWDToolsCompletion(void);
 void CL_Demo_Jump(double seconds, int relative, demoseekingtype_t seeking);
 void CL_Demo_Init(void);
 void CL_Demo_Jump_Status_Check (void);
-void CL_Demo_Check_For_Rewind(float nextdemotime);
+void CL_Demo_Check_For_Rewind(double nextdemotime);
 void CL_Demo_Stop_Rewinding(void);
 double Demo_GetSpeed(void);
 void Demo_AdjustSpeed(void);
@@ -1453,7 +1452,7 @@ typedef struct scr_sshot_target_s {
 	char fileName[128];
 	byte* buffer;
 	qbool freeMemory;
-	qbool movie_capture;
+	qbool apng_frame;
 	size_t width;
 	size_t height;
 	image_format_t format;

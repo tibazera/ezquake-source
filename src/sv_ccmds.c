@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifndef CLIENTONLY
 #include "qwsvdef.h"
+#include <inttypes.h>
 #ifndef SERVERONLY
 #include "config_manager.h"
 #include "menuqc.h"
@@ -422,16 +423,22 @@ void SV_Map (qbool now)
 	// if now, change it
 	if (now)
 	{
+		char current_level[MAX_QPATH], current_entityfile[MAX_QPATH];
+
 		if (!changed)
 			return;
 
 		changed = false;
 
-		if (!FS_FLocateFile(expanded, FSLFRT_IFFOUND, NULL))
+		if (!FS_FLocateFile(expanded, NULL))
 		{
 			Sys_Printf ("Can't find %s\n", expanded);
 			return;
 		}
+
+		// The mod can queue another map while SV_SpawnServer is still loading this one.
+		strlcpy (current_level, level, sizeof(current_level));
+		strlcpy (current_entityfile, entityfile, sizeof(current_entityfile));
 
 		if (sv.mvdrecording)
 			SV_MVDStop_f();
@@ -448,7 +455,7 @@ void SV_Map (qbool now)
 			date_t date;
 			SV_TimeOfDay(&date, "%a %b %d, %H:%M:%S %Y");
 			s = va("\\newmap\\%s\\\\\\\\%d-%d-%d %d:%d:%d\\\n",
-			       level,
+			       current_level,
 			       date.year,
 			       date.mon+1,
 			       //bliP: check me - date.mon or date.mon+1? existing code was date.mon+1
@@ -463,7 +470,7 @@ void SV_Map (qbool now)
 		}
 		// <-
 
-		SV_SpawnServer (level, !strcasecmp(Cmd_Argv(0), "devmap"), entityfile, false);
+		SV_SpawnServer (current_level, !strcasecmp(Cmd_Argv(0), "devmap"), current_entityfile, false);
 
 #ifdef SERVERONLY
 		SV_BroadcastCommand ("changing\n"
@@ -496,7 +503,7 @@ void SV_Map (qbool now)
 	// Flush FS cache on each map change.
 	FS_FlushFSHash();
 
-	if (!FS_FLocateFile(expanded, FSLFRT_IFFOUND, NULL))
+	if (!FS_FLocateFile(expanded, NULL))
 	{
 		Con_Printf ("Can't find %s\n", expanded);
 		return;
@@ -566,10 +573,14 @@ void SV_ListFiles_f (void)
 
 	Con_Printf("Content of %s/*.*\n", dirname);
 	dir = Sys_listdir(va("%s", dirname), ".*", SORT_BY_NAME);
+	if (dir.incomplete) {
+		Con_Printf("Directory listing is incomplete\n");
+	}
 	list = dir.files;
 	if (!list->name[0])
 	{
-		Con_Printf("No files\n");
+		if (!dir.incomplete)
+			Con_Printf("No files\n");
 		return;
 	}
 
@@ -590,14 +601,14 @@ void SV_ListFiles_f (void)
 	{
 		if (!strstr(list->name, key) || list->isdir)
 			continue;
-		if ((int)list->size / 1024 > 0)
+		if (list->size >= 1024)
 			Con_Printf("%s %.0fKB (%.2fMB)\n", list->name,
-			           (float)list->size / 1024, (float)list->size / 1024 / 1024);
+			           (double)list->size / 1024, (double)list->size / 1024 / 1024);
 		else
-			Con_Printf("%s %dB\n", list->name, list->size);
+			Con_Printf("%s %" PRId64 "B\n", list->name, list->size);
 	}
 	Con_Printf("Total: %d files, %.0fKB (%.2fMB)\n", dir.numfiles,
-	           (float)dir.size / 1024, (float)dir.size / 1024 / 1024);
+	           (double)dir.size / 1024, (double)dir.size / 1024 / 1024);
 }
 
 /*==================
@@ -676,11 +687,15 @@ void SV_RemoveFile_f (void)
 	{
 		dir_t dir;
 		file_t *list;
+		int failed = 0;
 
 		// remove all files with specified token
 		filename++;
 
-		dir = Sys_listdir(va("%s", dirname), ".*", SORT_BY_NAME);
+		dir = Sys_listdir(dirname, ".*", SORT_BY_NAME);
+		if (dir.names_incomplete) {
+			Con_Printf("Directory listing is incomplete\n");
+		}
 		list = dir.files;
 		for (i = 0; list->name[0]; list++)
 		{
@@ -691,11 +706,15 @@ void SV_RemoveFile_f (void)
 					Con_Printf("Removing %s...\n", list->name);
 					i++;
 				}
+				else
+					failed++;
 			}
 		}
 		if (i)
 			Con_Printf("%d files removed\n", i);
-		else
+		if (failed)
+			Con_Printf("Failed to remove %d file%s\n", failed, failed == 1 ? "" : "s");
+		else if (!i && !dir.names_incomplete)
 			Con_Printf("No matching found\n");
 	}
 	else // 1 file
@@ -1863,7 +1882,7 @@ void SV_InitOperatorCommands (void)
 
 	Cvar_Register (&sv_cheats);
 
-	if (SV_CommandLineEnableCheats())
+	if (COM_CheckParm(cmdline_param_server_enablecheats))
 	{
 		sv_allow_cheats = true;
 		Cvar_SetValue (&sv_cheats, 1);
@@ -1903,7 +1922,7 @@ void SV_InitOperatorCommands (void)
 	Cmd_AddCommand ("chmod", SV_ChmodFile_f);
 #endif //_WIN32
 	//<-
-	if (SV_CommandLineEnableLocalCommand())
+	if (COM_CheckParm(cmdline_param_server_enablelocalcommand))
 		Cmd_AddCommand ("localcommand", SV_LocalCommand_f);
 #endif
 

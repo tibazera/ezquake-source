@@ -27,6 +27,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define __APPLE_USE_RFC_3542 // IPV6_RECVPKTINFO
 #endif
 
+#include <inttypes.h>
+
 #ifdef SERVERONLY
 #include "qwsvdef.h"
 #else
@@ -109,14 +111,6 @@ netadr_t	net_from;
 sizebuf_t	net_message;
 
 static byte net_message_buffer[MSG_BUF_SIZE];
-
-#ifdef EZQUAKE_CMDLINE_PARAMS_H
-#define NET_IP_ARGUMENT cmdline_param_net_ipaddress
-#define NET_SERVER_PORT_ARGUMENT cmdline_param_net_serverport
-#else
-#define NET_IP_ARGUMENT "-ip"
-#define NET_SERVER_PORT_ARGUMENT "-port"
-#endif
 
 // forward definition.
 qbool NET_GetPacketEx (netsrc_t netsrc, qbool delay);
@@ -1314,7 +1308,7 @@ qbool NET_SendUDPPacket (netsrc_t netsrc, int length, void *data, netadr_t to)
 		if (err == EWOULDBLOCK || err == ECONNREFUSED || err == EADDRNOTAVAIL || err == ENOBUFS)
 			; // nothing
 		else
-			Con_Printf ("NET_SendPacket: UDP send: (%i): %s %llu\n", err, strerror(err), (unsigned long long)socket);
+			Con_Printf ("NET_SendPacket: UDP send: (%i): %s %" PRIu64 "\n", err, strerror(err), (uint64_t)socket);
 		return false;
 	}
 
@@ -1666,7 +1660,7 @@ static socket_t NET_BindSocket(const struct sockaddr *address, socklen_t address
 static socket_t NET_OpenSocketIPv4(unsigned short port, int type, qbool quiet)
 {
 	struct sockaddr_in address = {0};
-	int i = COM_CheckParm(NET_IP_ARGUMENT);
+	int i = COM_CheckParm(cmdline_param_net_ipaddress);
 
 	address.sin_family = AF_INET;
 	address.sin_addr.s_addr = i && i + 1 < COM_Argc() ? inet_addr(COM_Argv(i + 1)) : INADDR_ANY;
@@ -1701,7 +1695,7 @@ static socket_t NET_OpenBrowserSocket(int family, unsigned short port, int type,
 		socklen_t size;
 		int ip6 = COM_CheckParm(cmdline_param_net_ip6address);
 
-		if ((!ip6 && COM_CheckParm(NET_IP_ARGUMENT)) || !NET_IPv6BindAddress(ip6, &bind_address))
+		if ((!ip6 && COM_CheckParm(cmdline_param_net_ipaddress)) || !NET_IPv6BindAddress(ip6, &bind_address))
 			return INVALID_SOCKET;
 		bind_address.port = port == PORT_ANY ? 0 : htons(port);
 		size = NetadrToSockadr(&bind_address, &address);
@@ -1758,7 +1752,7 @@ static qbool NET_OpenGameUDP(unsigned short port, socket_t *ipv4, socket_t *ipv6
 	}
 	// A configured IPv4 interface retains its IPv4-only behavior unless
 	// an IPv6 interface is also specified.
-	if (!ip6 && COM_CheckParm(NET_IP_ARGUMENT)) {
+	if (!ip6 && COM_CheckParm(cmdline_param_net_ipaddress)) {
 		return true;
 	}
 	if (getsockname(*ipv4, (struct sockaddr *)&bound_address, &address_size) != SOCKET_ERROR) {
@@ -2196,7 +2190,7 @@ void NET_InitServer (void)
 	int port = PORT_SERVER;
 	int p;
 
-	p = COM_CheckParm (NET_SERVER_PORT_ARGUMENT);
+	p = COM_CheckParm(cmdline_param_net_serverport);
 	if (p && p < COM_Argc()) {
 		port = atoi(COM_Argv(p+1));
 	}

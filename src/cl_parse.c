@@ -23,6 +23,7 @@ $Id: cl_parse.c,v 1.135 2007-10-28 19:56:44 qqshka Exp $
 #include "quakedef.h"
 #include "cl_session.h"
 #include "ezcsqc.h"
+#include <limits.h>
 #include <errno.h>
 #include "gl_model.h"
 #include "cdaudio.h"
@@ -59,16 +60,10 @@ $Id: cl_parse.c,v 1.135 2007-10-28 19:56:44 qqshka Exp $
 
 int CL_LoginImageId(const char* name);
 
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-void IN_ServerSideWeaponSelectionResponse(const char* s);
-#endif
-
 #ifdef MVD_PEXT1_HIDDEN_MESSAGES
 static void CL_ParseAntilagPosition(int size);
 static void CL_ParseDemoInfo(int size);
-static void CL_ParseDemoWeapon(int size, qbool server_side);
 static void CL_ParseDamageDone(int size);
-static void CL_ParseDemoWeaponInstruction(int size);
 static void CL_ParseUserCommand(int size);
 #endif // MVD_PEXT1_HIDDEN_MESSAGES
 
@@ -960,8 +955,10 @@ int CL_RequestADownloadChunk(void)
 
 		if (!recievedblock[b&(MAXBLOCKS-1)]) // Don't ask for ones we've already got.
 		{
-			if (b >= (downloadsize+DLBLOCKSIZE-1)/DLBLOCKSIZE)	// Don't ask for blocks that are over the size of the file.
+			// Skip blocks beyond the end of the file.
+			if (b >= ((int64_t)downloadsize + DLBLOCKSIZE - 1) / DLBLOCKSIZE) {
 				continue;
+			}
 			return b;
 		}
 	}
@@ -986,6 +983,11 @@ void CL_SendChunkDownloadReq(void)
 		{
 			const char *version = Info_ValueForKey(cl.serverinfo, "*version");
 
+			if (receivedbytes != downloadsize) {
+				return;
+			}
+			cls.downloadpercent = 100;
+
 			// stopdownload clears the server's demo queue, so signal completion with nextdl.
 			if (strstr(version, "MVDSV") || !strncmp(version, "EZQUAKE ", sizeof("EZQUAKE ") - 1)) {
 				CL_SendClientCommand(true, "nextdl %d %d %d", i, cls.downloadpercent, chunked_download_number);
@@ -993,7 +995,6 @@ void CL_SendChunkDownloadReq(void)
 				CL_SendClientCommand(true, "stopdownload");
 			}
 
-			cls.downloadpercent = 100;
 			CL_FinishDownload(); // this also request next dl
 		}
 		else
@@ -1041,6 +1042,8 @@ void CL_ParseChunkedDownload(void)
 	int totalsize;
 	int chunknum;
 	char data[DLBLOCKSIZE];
+	int64_t offset;
+	size_t bytes;
 	double tm;
 
 	chunknum = MSG_ReadLong();
@@ -1048,6 +1051,11 @@ void CL_ParseChunkedDownload(void)
 	{
 		totalsize = MSG_ReadLong();
 		svname    = MSG_ReadString();
+
+		// A local stop already advanced the queue. Ignore its acknowledgement.
+		if (totalsize == -3 && !cls.download) {
+			return;
+		}
 
 		if (cls.download) 
 		{ 
@@ -1145,7 +1153,23 @@ void CL_ParseChunkedDownload(void)
 		return;
 	}
 
-	receivedbytes += DLBLOCKSIZE;
+	offset = (int64_t)chunknum * DLBLOCKSIZE;
+	if (offset >= downloadsize) {
+		return;
+	}
+	bytes = (size_t)min(DLBLOCKSIZE, downloadsize - offset);
+
+	// Commit this block before advancing the request window.
+	if (FS_FileSeek(cls.download, offset, SEEK_SET) ||
+		fwrite(data, 1, bytes, cls.download) != bytes || fflush(cls.download)) {
+		Com_Printf("Failed to write %s\n", cls.downloadtempname);
+		CL_SendClientCommand(true, "stopdownload");
+		cls.downloadpercent = 0;
+		CL_FinishDownload();
+		return;
+	}
+
+	receivedbytes += (int)bytes;
 	recievedblock[chunknum&(MAXBLOCKS-1)] = true;
 
 	while(recievedblock[firstblock&(MAXBLOCKS-1)])
@@ -1154,13 +1178,7 @@ void CL_ParseChunkedDownload(void)
 		firstblock++;
 	}
 
-	fseek(cls.download, chunknum * DLBLOCKSIZE, SEEK_SET);
-	if (downloadsize - chunknum * DLBLOCKSIZE < DLBLOCKSIZE)	//final block is actually meant to be smaller than we recieve.
-		fwrite(data, 1, downloadsize - chunknum * DLBLOCKSIZE, cls.download);
-	else
-		fwrite(data, 1, DLBLOCKSIZE, cls.download);
-
-	cls.downloadpercent = receivedbytes/(float)downloadsize*100;
+	cls.downloadpercent = (int)((int64_t)receivedbytes * 100 / downloadsize);
 
 	tm = Sys_DoubleTime() - cls.downloadstarttime; // how long we dl-ing
 	cls.downloadrate = (tm ? receivedbytes / 1024 / tm : 0); // some average dl speed in KB/s
@@ -1199,7 +1217,10 @@ void CL_RequestNextDownload (void)
 void CL_FinishDownload(void)
 {
 	if (cls.download) {
-		fclose (cls.download);
+		int failed = ferror(cls.download);
+		if (fclose(cls.download) || failed) {
+			cls.downloadpercent = 0;
+		}
 
 		if (cls.downloadpercent == 100) {
 			Com_DPrintf("Download took %.1f seconds\n", Sys_DoubleTime() - cls.downloadstarttime);
@@ -1250,7 +1271,7 @@ void CL_ParseDownload (void)
 
 	double current = Sys_DoubleTime();
 	static double time = 0;
-	static int s = 0;
+	static int64_t s = 0;
 
 	#ifdef FTE_PEXT_CHUNKEDDOWNLOADS
 	if (cls.fteprotocolextensions & FTE_PEXT_CHUNKEDDOWNLOADS)
@@ -1320,7 +1341,11 @@ void CL_ParseDownload (void)
 		}
 	}
 
-	fwrite (net_message.data + msg_readcount, 1, size, cls.download);
+	// Drain the transfer after a write error. CL_FinishDownload checks ferror
+	// and discards the incomplete file before advancing the queue.
+	if (!ferror(cls.download) && fwrite(net_message.data + msg_readcount, 1, size, cls.download) != (size_t)size) {
+		Com_Printf("Failed to write %s\n", cls.downloadtempname);
+	}
 	msg_readcount += size;
 
 	if (percent != 100) 
@@ -1359,7 +1384,7 @@ void CL_NextUpload(void)
 	int		r;
 	int		percent;
 	int		size;
-	static int s = 0;
+	static int64_t s = 0;
 	double current = Sys_DoubleTime();
 	static double	time;
 
@@ -1367,8 +1392,6 @@ void CL_NextUpload(void)
 		return;
 
 	r = min(cls.upload_size - cls.upload_pos, (int)sizeof(buffer));
-	MSG_WriteByte (&cls.netchan.message, clc_upload);
-	MSG_WriteShort (&cls.netchan.message, r);
 
 	if (cls.is_file)
 	{
@@ -1385,8 +1408,10 @@ void CL_NextUpload(void)
 	}
 	cls.upload_pos += r;
 	size = cls.upload_size ? cls.upload_size : 1;
-	percent = cls.upload_pos * 100 / size;
+	percent = (int)((int64_t)cls.upload_pos * 100 / size);
 	cls.uploadpercent = percent;
+	MSG_WriteByte (&cls.netchan.message, clc_upload);
+	MSG_WriteShort (&cls.netchan.message, r);
 	MSG_WriteByte (&cls.netchan.message, percent);
 	SZ_Write (&cls.netchan.message, buffer, r);
 
@@ -1454,6 +1479,7 @@ void CL_StartFileUpload (void)
 {
 	char *name;
 	int i;
+	int64_t length;
 	extern cvar_t cl_allow_uploads;
 
 	if (!cl_allow_uploads.integer)
@@ -1510,7 +1536,13 @@ void CL_StartFileUpload (void)
 		return;
 	}
 
-	cls.upload_size = FS_FileLength(cls.upload);
+	length = FS_FileLength(cls.upload);
+	if (length < 0 || length > INT_MAX) {
+		Com_Printf("Invalid upload size for %s\n", cls.uploadname);
+		CL_StopUpload();
+		return;
+	}
+	cls.upload_size = (int)length;
 	cls.upload_pos = 0;
 
 	Com_Printf ("Upload starting: %s (%d bytes)...\n", cls.uploadname, cls.upload_size);
@@ -1630,13 +1662,6 @@ void CL_ParseServerData (void)
 			cls.mvdprotocolextensions1 = MSG_ReadLong();
 			Com_DPrintf("Using MVDSV extensions 0x%x\n", cls.mvdprotocolextensions1);
 			if (!cls.demoplayback) {
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-				extern cvar_t cl_pext_serversideweapon;
-
-				if (cl_pext_serversideweapon.integer && !(cls.mvdprotocolextensions1 & MVD_PEXT1_SERVERSIDEWEAPON)) {
-					Con_Printf("&cf00Warning&r: weapon scripts will be executed client-side\n");
-				}
-#endif
 #ifdef MVD_PEXT1_HIGHLAGTELEPORT
 				if (cl_pext_lagteleport.integer && !(cls.mvdprotocolextensions1 & MVD_PEXT1_HIGHLAGTELEPORT)) {
 					Con_Printf("&cf00Warning&r: high-lag teleport fix not available\n");
@@ -4123,13 +4148,6 @@ void CL_ParseStufftext (void)
 			}
 		}
 	}
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	else if (!strncmp(s, "//mvdsv_ssw ", sizeof("//mvdsv_ssw ") - 1)) {
-		if (!cls.demoplayback && !cl.spectator) {
-			IN_ServerSideWeaponSelectionResponse(s + sizeof("//mvdsv_ssw ") - 1);
-		}
-	}
-#endif
 	else
 	{
 		Cbuf_AddTextEx(&cbuf_svc, s);
@@ -5268,17 +5286,22 @@ static void CL_InitialiseDemoMessageIfRequired(void)
 void CL_ParseHiddenDataMessage(void)
 {
 	while (true) {
-		int size = LittleLong(MSG_ReadLong());
+		int size = MSG_ReadLong();
 		int protocol_version = 0, type;
 
-		if (size == -1) {
+		if (msg_badread || size == -1) {
 			break;
 		}
 
-		type = LittleLong(MSG_ReadShort());
-		while (type == 0xFFFF && size > 0) {
-			type = LittleLong(MSG_ReadShort());
+		// MSG_ReadShort returns a signed value; hidden message types are unsigned.
+		type = (unsigned short)MSG_ReadShort();
+		while (!msg_badread && type == mvdhidden_extended) {
+			type = (unsigned short)MSG_ReadShort();
 			++protocol_version;
+		}
+
+		if (msg_badread) {
+			return;
 		}
 
 		if (protocol_version != 0) {
@@ -5293,20 +5316,11 @@ void CL_ParseHiddenDataMessage(void)
 		case mvdhidden_demoinfo:
 			CL_ParseDemoInfo(size);
 			break;
-		case mvdhidden_usercmd_weapons:
-			CL_ParseDemoWeapon(size, false);
-			break;
-		case mvdhidden_usercmd_weapons_ss:
-			CL_ParseDemoWeapon(size, true);
-			break;
 		case mvdhidden_usercmd:
 			CL_ParseUserCommand(size);
 			break;
 		case mvdhidden_dmgdone:
 			CL_ParseDamageDone(size);
-			break;
-		case mvdhidden_usercmd_weapon_instruction:
-			CL_ParseDemoWeaponInstruction(size);
 			break;
 #ifdef MVD_PEXT1_SPRAYS
 		case mvdhidden_spray:
@@ -5412,126 +5426,6 @@ static void CL_ParseAntilagPosition(int size)
 				cl.antilag_positions[position.playernum].clientpresent = clientpos_valid;
 			}
 		}
-	}
-}
-
-static void CL_ParseDemoWeaponInstruction(int size)
-{
-	extern cvar_t cl_debug_weapon_view;
-
-	byte playernum;
-	byte flags;
-	int mode;
-	byte weaponlist[10];
-
-	playernum = MSG_ReadByte();
-	flags = MSG_ReadByte();
-	LittleLong(MSG_ReadLong()); // sequence_set =
-	mode = LittleLong(MSG_ReadLong());
-
-	MSG_ReadData(weaponlist, sizeof(weaponlist));
-
-	if (cl_debug_weapon_view.integer && playernum == cl.viewplayernum) {
-		char description[128] = { 0 };
-		int i;
-
-		strlcat(description, "WS(I) ", sizeof(description));
-		if (flags & MVDHIDDEN_SSWEAPON_HIDE_AXE) {
-			strlcat(description, "hide(1) ", sizeof(description));
-		}
-		if (flags & MVDHIDDEN_SSWEAPON_HIDE_SG) {
-			strlcat(description, "hide(2) ", sizeof(description));
-		}
-		if (flags & MVDHIDDEN_SSWEAPON_HIDEONDEATH) {
-			strlcat(description, "hod ", sizeof(description));
-		}
-		if (flags & MVDHIDDEN_SSWEAPON_ENABLED) {
-			strlcat(description, "enabled ", sizeof(description));
-		}
-		else {
-			strlcat(description, "disabled ", sizeof(description));
-		}
-		if (flags & MVDHIDDEN_SSWEAPON_FORGETORDER) {
-			strlcat(description, "forget ", sizeof(description));
-		}
-		if (mode & clc_mvd_weapon_mode_presel) {
-			strlcat(description, "presel ", sizeof(description));
-		}
-		if (mode & clc_mvd_weapon_mode_iffiring) {
-			strlcat(description, "iffiring ", sizeof(description));
-		}
-
-		strlcat(description, "[", sizeof(description));
-		for (i = 0; i < sizeof(weaponlist) / sizeof(weaponlist[0]); ++i) {
-			if (!weaponlist[i]) {
-				break;
-			}
-
-			strlcat(description, va("%s%d", (i ? "," : ""), weaponlist[i]), sizeof(description));
-		}
-		strlcat(description, "]", sizeof(description));
-
-		Con_Printf("%s\n", description);
-	}
-}
-
-static void CL_ParseDemoWeapon(int size, qbool server_side)
-{
-	extern cvar_t cl_debug_weapon_view;
-	byte playernum = MSG_ReadByte();
-	int items = LittleLong(MSG_ReadLong());
-	byte shells = MSG_ReadByte();
-	byte nails = MSG_ReadByte();
-	byte rockets = MSG_ReadByte();
-	byte cells = MSG_ReadByte();
-	byte choice = MSG_ReadByte();
-	char* str = MSG_ReadString();
-	char indicator = (server_side ? 'S' : 'C');
-
-	if (cl_debug_weapon_view.integer && playernum == cl.viewplayernum) {
-		char script_options[128] = { 0 };
-		const char* has_weapon = "&c0f0";
-		const char* no_weapon = "&cf00";
-		const char* no_ammo = "&cff0";
-		const char* unknown_weapon = "[";
-
-		while (*str) {
-			const char* prefix = unknown_weapon;
-			const char* postfix = "";
-			switch (*str) {
-			case 1:
-				prefix = (items & IT_AXE) ? has_weapon : no_weapon;
-				break;
-			case 2:
-				prefix = (items & IT_SHOTGUN) ? (shells > 0 ? has_weapon : no_ammo) : no_weapon;
-				break;
-			case 3:
-				prefix = (items & IT_SUPER_SHOTGUN) ? (shells > 1 ? has_weapon : no_ammo) : no_weapon;
-				break;
-			case 4:
-				prefix = (items & IT_NAILGUN) ? (nails > 0 ? has_weapon : no_ammo) : no_weapon;
-				break;
-			case 5:
-				prefix = (items & IT_SUPER_NAILGUN) ? (nails > 1 ? has_weapon : no_ammo) : no_weapon;
-				break;
-			case 6:
-				prefix = (items & IT_GRENADE_LAUNCHER) ? (rockets > 0 ? has_weapon : no_ammo) : no_weapon;
-				break;
-			case 7:
-				prefix = (items & IT_ROCKET_LAUNCHER) ? (rockets > 0 ? has_weapon : no_ammo) : no_weapon;
-				break;
-			case 8:
-				prefix = (items & IT_LIGHTNING) ? (rockets > 0 ? has_weapon : no_ammo) : no_weapon;
-				break;
-			default:
-				prefix = "[";
-				postfix = "]";
-			}
-			strlcat(script_options, va("%s%d&r%s", prefix, str[0], postfix), sizeof(script_options));
-			str++;
-		}
-
-		Con_Printf("WS(%c) %s, A %d,%d,%d,%d => %d\n", indicator, script_options, shells, nails, rockets, cells, choice);
 	}
 }
 

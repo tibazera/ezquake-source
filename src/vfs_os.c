@@ -28,7 +28,6 @@
 #include "common.h"
 #include "fs.h"
 #include "vfs.h"
-#include <limits.h>
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <io.h>
@@ -59,39 +58,34 @@ static int VFSOS_WriteBytes (struct vfsfile_s *file, const void *buffer, int byt
 	return (int)fwrite(buffer, 1, bytestowrite, intfile->handle);
 }
 
-static int VFSOS_Seek (struct vfsfile_s *file, unsigned long pos, int whence)
+static int VFSOS_Seek (struct vfsfile_s *file, int64_t pos, int whence)
 {
 	vfsosfile_t *intfile = (vfsosfile_t*)file;
-	return (int)fseek(intfile->handle, pos, whence);
+	return FS_FileSeek(intfile->handle, pos, whence);
 }
 
-static unsigned long VFSOS_Tell (struct vfsfile_s *file)
+static int64_t VFSOS_Tell (struct vfsfile_s *file)
 {
 	vfsosfile_t *intfile = (vfsosfile_t*)file;
-	return ftell(intfile->handle);
+	return FS_FileTell(intfile->handle);
 }
 
-static unsigned long VFSOS_GetSize (struct vfsfile_s *file)
+static int64_t VFSOS_GetSize (struct vfsfile_s *file)
 {
 	vfsosfile_t *intfile = (vfsosfile_t*)file;
-
-	unsigned long curpos, maxlen;
-
-	// FIXME: add error checks here?
-
-	curpos = ftell(intfile->handle);
-	fseek(intfile->handle, 0, SEEK_END);
-	maxlen = ftell(intfile->handle);
-	fseek(intfile->handle, curpos, SEEK_SET);
-
-	return maxlen;
+	return FS_FileLength(intfile->handle);
 }
 
-static void VFSOS_Close(vfsfile_t *file)
+static qbool VFSOS_Close(vfsfile_t *file)
 {
 	vfsosfile_t *intfile = (vfsosfile_t*)file;
-	fclose(intfile->handle);
+	qbool ok = !ferror(intfile->handle);
+
+	if (fclose(intfile->handle) != 0) {
+		ok = false;
+	}
 	Q_free(file);
+	return ok;
 }
 
 vfsfile_t *FS_OpenTemp(void)
@@ -117,39 +111,56 @@ vfsfile_t *FS_OpenTemp(void)
 	return (vfsfile_t*)file;
 }
 
+#ifdef _WIN32
+typedef struct _stat64 vfsosstat_t;
+#else
+typedef struct stat vfsosstat_t;
+#endif
+
+static qbool VFSOS_Stat(FILE *f, vfsosstat_t *st)
+{
+#ifdef _WIN32
+	return _fstat64(_fileno(f), st) == 0;
+#else
+	return fstat(fileno(f), st) == 0;
+#endif
+}
+
+// The file must come from VFSOS_Open.
+qbool VFSOS_GetState(vfsfile_t *file, vfsosstate_t *state)
+{
+	vfsosstat_t st;
+
+	if (!VFSOS_Stat(((vfsosfile_t *)file)->handle, &st)) {
+		return false;
+	}
+	state->size = st.st_size;
+	state->mtime = st.st_mtime;
+	state->ctime = st.st_ctime;
+	return true;
+}
+
 // On some systems fopen succeeds on directories. Check the opened file
 // so a directory cannot hide a file further down the search path.
-static FILE *VFSOS_OpenRead(const char *path, const char *mode, int *length)
+static FILE *VFSOS_OpenRead(const char *path, const char *mode, int64_t *length)
 {
 	FILE *f = fopen(path, mode);
-	int result;
-#ifdef _WIN32
-	struct _stat64 st;
-#else
-	struct stat st;
-#endif
+	vfsosstat_t st;
 
 	if (!f) {
 		return NULL;
 	}
 
-#ifdef _WIN32
-	result = _fstat64(_fileno(f), &st);
-#else
-	result = fstat(fileno(f), &st);
-#endif
-	if (result != 0 || (st.st_mode & S_IFMT) == S_IFDIR) {
+	if (!VFSOS_Stat(f, &st) || (st.st_mode & S_IFMT) == S_IFDIR) {
 		fclose(f);
 		return NULL;
 	}
 
 	if (length) {
-		if ((st.st_mode & S_IFMT) == S_IFREG && st.st_size >= 0 && st.st_size <= INT_MAX) {
-			*length = (int)st.st_size;
-		}
-		else {
-			fseek(f, 0, SEEK_END);
-			*length = ftell(f);
+		*length = (st.st_mode & S_IFMT) == S_IFREG ? st.st_size : FS_FileLength(f);
+		if (*length < 0) {
+			fclose(f);
+			return NULL;
 		}
 	}
 	return f;
@@ -220,7 +231,7 @@ static void FSOS_ClosePath(void *handle)
 	Q_free(handle);
 }
 
-static int FSOS_RebuildFSHash(char *filename, int filesize, void *data);
+static int FSOS_RebuildFSHash(char *filename, int64_t filesize, void *data);
 
 static void FSOS_IndexDirectory(void *handle, char *match)
 {
@@ -229,14 +240,18 @@ static void FSOS_IndexDirectory(void *handle, char *match)
 	}
 }
 
-static int FSOS_RebuildFSHash(char *filename, int filesize, void *data)
+static int FSOS_RebuildFSHash(char *filename, int64_t filesize, void *data)
 {
 	if (filename[strlen(filename)-1] == '/')
 	{	//this is actually a directory
 
-		char childpath[256];
-		snprintf(childpath, sizeof (childpath), "%s*", filename);
-		FSOS_IndexDirectory(data, childpath);
+		char childpath[MAX_OSPATH];
+		if (FS_FormatOSPath(childpath, sizeof(childpath), "%s*", filename)) {
+			FSOS_IndexDirectory(data, childpath);
+		}
+		else {
+			FS_IndexIncomplete();
+		}
 		return true;
 	}
 	FS_IndexFile(filename, data);
@@ -256,15 +271,6 @@ static qbool FSOS_FLocate(void *handle, flocation_t *loc, const char *filename, 
 	if (hashedresult && (void *)hashedresult != handle)
 		return false;
 
-/*
-	if (!static_registered)
-	{	// if not a registered version, don't ever go beyond base
-		if ( strchr (filename, '/') || strchr (filename,'\\'))
-			continue;
-	}
-*/
-
-// check a file in the directory tree
 	if (!FS_FormatOSPath(netpath, sizeof(netpath), "%s/%s", (char *)handle, filename))
 		return false;
 
@@ -284,23 +290,7 @@ static qbool FSOS_FLocate(void *handle, flocation_t *loc, const char *filename, 
 	return true;
 }
 
-void FSOS_ReadFile(void *handle, flocation_t *loc, char *buffer)
-{
-	FILE *f;
-	int read;
-
-	f = fopen(loc->rawname, "rb");
-	if (!f)	//err...
-		return;
-	fseek(f, loc->offset, SEEK_SET);
-	read = (int)fread(buffer, 1, loc->len, f);
-	if (read != loc->len) {
-		Con_Printf ("Can't read file \"%s\" (%d bytes, expected %d)\n", loc->rawname, read, loc->len);
-	}
-	fclose(f);
-}
-
-static int FSOS_EnumerateFiles (void *handle, char *match, int (*func)(char *, int, void *), void *parm)
+static int FSOS_EnumerateFiles (void *handle, char *match, sys_enum_cb_t func, void *parm)
 {
 	return Sys_EnumerateFiles(handle, match, func, parm) != 0;
 }
@@ -310,7 +300,6 @@ searchpathfuncs_t osfilefuncs = {
 	FSOS_ClosePath,
 	FSOS_BuildHash,
 	FSOS_FLocate,
-	FSOS_ReadFile,
 	FSOS_EnumerateFiles,
 	NULL,
 	FSOS_OpenVFS
