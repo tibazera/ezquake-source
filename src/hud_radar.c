@@ -65,7 +65,7 @@ static qbool radar_show_gl = false;
 static qbool radar_show_rl = false;
 static qbool radar_show_lg = false;
 
-#define RADAR_SHOW_ITEMS (radar_show_backpacks || radar_show_health || radar_show_ra || radar_show_ya || radar_show_ga || radar_show_rockets || radar_show_nails || radar_show_cells || radar_show_shells || radar_show_quad || radar_show_pent || radar_show_ring || radar_show_suit)
+#define RADAR_SHOW_ITEMS (radar_show_backpacks || radar_show_health || radar_show_ra || radar_show_ya || radar_show_ga || radar_show_rockets || radar_show_nails || radar_show_cells || radar_show_shells || radar_show_quad || radar_show_pent || radar_show_ring || radar_show_suit || radar_show_mega)
 static qbool radar_show_backpacks = false;
 static qbool radar_show_health = false;
 static qbool radar_show_ra = false;
@@ -803,6 +803,10 @@ static void Radar_DrawEntities(int x, int y, float scale, float player_size, int
 		int entity_p_y = 0;
 
 		for (i = 0; i < stats_important_ents->count; i++) {
+			if (!StatsGrid_HoldItemInUse(&stats_important_ents->list[i])) {
+				continue;
+			}
+
 			entity_p_x = x + Q_rint((map_x_slope * 8 * stats_important_ents->list[i].origin[0] + map_x_intercept) * scale);
 			entity_p_y = y + Q_rint((map_y_slope * 8 * stats_important_ents->list[i].origin[1] + map_y_intercept) * scale);
 
@@ -1375,8 +1379,8 @@ void SCR_HUD_DrawRadar(hud_t *hud)
 			Radar_DrawGrid(stats_grid, x, y, scale, width, height, hud_radar_show_stats->value);
 		}
 
-		// Draw entities such as powerups, weapons and backpacks.
-		if (RADAR_SHOW_WEAPONS || RADAR_SHOW_ITEMS || RADAR_SHOW_OTHER) {
+		// Draw entities such as powerups, weapons and backpacks, and the hold areas.
+		if (RADAR_SHOW_WEAPONS || RADAR_SHOW_ITEMS || RADAR_SHOW_OTHER || hud_radar_show_hold->value) {
 			Radar_DrawEntities(
 				x, y, scale, player_size,
 				hud_radar_show_hold->value, hud_radar_scale->value, hud_radar_simple->value, hud_radar_proportional->integer

@@ -1059,12 +1059,16 @@
           "name": "0"
         },
         {
-          "description": "Shows the time you spent on server.",
+          "description": "Shows the server's time since the current map or MVD demo started, or the client's own timer if that is not available.",
           "name": "1"
         },
         {
           "description": "Shows the time of day.",
           "name": "2"
+        },
+        {
+          "description": "Shows the client uptime (mm:ss, starts over every hour).",
+          "name": "3"
         }
       ]
     },
@@ -7401,11 +7405,11 @@
           "name": "0"
         },
         {
-          "description": "Client uptime",
+          "description": "Client uptime (mm:ss, starts over every hour)",
           "name": "1"
         },
         {
-          "description": "Time spent on server",
+          "description": "Server's time since the current map or MVD demo started, or the client's own timer if that is not available",
           "name": "2"
         }
       ]
@@ -9789,6 +9793,7 @@
     "hud_gun_style": {
       "desc": "Switches graphical style of the current weapon's icon.",
       "group-id": "19",
+      "remarks": "tp_name_X is the variable with the name of the weapon shown, for example tp_name_rl.\nThe weapon shown is active while you hold it. With weapon preselection (cl_weaponpreselect) the icon can also show a weapon you do not hold yet. It is then inactive, and styles 1 to 4 swap white and gold.",
       "type": "enum",
       "values": [
         {
@@ -9812,8 +9817,20 @@
           "name": "4"
         },
         {
-          "description": "Text: value of tp_name_X, where X is the name of the current gun held.",
+          "description": "Text: value of tp_name_X active, gold inactive",
           "name": "5"
+        },
+        {
+          "description": "Text: white active, value of tp_name_X inactive",
+          "name": "6"
+        },
+        {
+          "description": "Text: value of tp_name_X active, white inactive",
+          "name": "7"
+        },
+        {
+          "description": "Text: gold active, value of tp_name_X inactive",
+          "name": "8"
         }
       ]
     },
@@ -19234,23 +19251,34 @@
     },
     "scr_conback": {
       "default": "1",
-      "desc": "Allows display of map preview as a console background.",
+      "desc": "Choose the console background.",
       "group-id": "5",
       "type": "enum",
       "values": [
         {
-          "description": "Never display map preview.",
+          "description": "Use the console picture.",
           "name": "0"
         },
         {
-          "description": "Display map preview on level loading process.",
+          "description": "Show the map preview while loading and the console picture otherwise.",
           "name": "1"
         },
         {
-          "description": "Always display map preview as a console background.",
+          "description": "Show the map preview whenever available.",
           "name": "2"
+        },
+        {
+          "description": "Use a solid color set by scr_concolor. The default is black.",
+          "name": "3"
         }
       ]
+    },
+    "scr_concolor": {
+      "default": "0 0 0",
+      "desc": "Console background color when scr_conback is 3.",
+      "group-id": "5",
+      "remarks": "Use three RGB values from 0 to 255, for example \"16 24 32\". scr_conalpha controls opacity during play. The loading background is opaque.",
+      "type": "string"
     },
     "scr_conpicture": {
       "default": "conback",
@@ -20537,11 +20565,11 @@
           "name": "0"
         },
         {
-          "description": "More accurate counter (Best used when LPB).",
+          "description": "Show the speed as a number, e.g. 320.",
           "name": "1"
         },
         {
-          "description": "Predicted speed (Less laggy when HPB).",
+          "description": "Show the same number followed by SPD, e.g. 320 SPD.",
           "name": "2"
         }
       ]
